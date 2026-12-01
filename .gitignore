@@ -1,0 +1,21 @@
+# Raw & processed datasets / binary shards (do not commit to Git)
+data/raw/
+data/smoke/
+data/processed/
+*.bin
+
+# Model checkpoints & logs
+checkpoints/
+*.pt
+*.safetensors
+
+# Python / pytest artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/

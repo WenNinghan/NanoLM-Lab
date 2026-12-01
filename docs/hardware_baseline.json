@@ -1,0 +1,21 @@
+{
+  "torch_version": "2.7.1+cu126",
+  "cuda_version": "12.6",
+  "device_name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+  "compute_capability": "8.9",
+  "sm_count": 20,
+  "total_vram_gb": 5.997,
+  "l2_cache_bytes": 25165824,
+  "l2_cache_mb": 24.0,
+  "bf16_supported": true,
+  "gemm_shape": [
+    4096,
+    4096
+  ],
+  "gemm_median_ms": 6.3983,
+  "sustained_bf16_tflops": 21.48,
+  "copy_buffer_mb": 128,
+  "copy_median_ms": 2.1027,
+  "empirical_dram_bw_gbs": 127.66,
+  "ridge_point_flops_per_byte": 168.26
+}

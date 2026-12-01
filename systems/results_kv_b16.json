@@ -1,0 +1,65 @@
+{
+  "batch_size": 16,
+  "results": [
+    {
+      "batch_size": 16,
+      "prompt_len": 64,
+      "total_len": 128,
+      "gen_tokens": 64,
+      "full_recompute_total_ms": 589.37,
+      "full_recompute_ms_per_step": 9.209,
+      "full_tok_s": 1737.4,
+      "kv_cache_total_ms": 603.39,
+      "kv_cache_ms_per_step": 9.428,
+      "kv_tok_s": 1697.1,
+      "speedup": 0.98,
+      "full_peak_vram_mb": 106.84,
+      "kv_peak_vram_mb": 282.1
+    },
+    {
+      "batch_size": 16,
+      "prompt_len": 192,
+      "total_len": 256,
+      "gen_tokens": 64,
+      "full_recompute_total_ms": 1014.24,
+      "full_recompute_ms_per_step": 15.848,
+      "full_tok_s": 1009.6,
+      "kv_cache_total_ms": 492.17,
+      "kv_cache_ms_per_step": 7.69,
+      "kv_tok_s": 2080.6,
+      "speedup": 2.06,
+      "full_peak_vram_mb": 172.37,
+      "kv_peak_vram_mb": 348.26
+    },
+    {
+      "batch_size": 16,
+      "prompt_len": 448,
+      "total_len": 512,
+      "gen_tokens": 64,
+      "full_recompute_total_ms": 2600.69,
+      "full_recompute_ms_per_step": 40.636,
+      "full_tok_s": 393.7,
+      "kv_cache_total_ms": 505.27,
+      "kv_cache_ms_per_step": 7.895,
+      "kv_tok_s": 2026.6,
+      "speedup": 5.15,
+      "full_peak_vram_mb": 303.44,
+      "kv_peak_vram_mb": 478.7
+    },
+    {
+      "batch_size": 16,
+      "prompt_len": 960,
+      "total_len": 1024,
+      "gen_tokens": 64,
+      "full_recompute_total_ms": 13263.43,
+      "full_recompute_ms_per_step": 207.241,
+      "full_tok_s": 77.2,
+      "kv_cache_total_ms": 588.19,
+      "kv_cache_ms_per_step": 9.19,
+      "kv_tok_s": 1740.9,
+      "speedup": 22.55,
+      "full_peak_vram_mb": 565.57,
+      "kv_peak_vram_mb": 741.57
+    }
+  ]
+}
