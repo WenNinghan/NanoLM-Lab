@@ -1,7 +1,7 @@
 """Shared Print-Native Editorial Style & QA Gate Helper (WRM / JoH Standard).
 
 Enforces:
-- Strict Times New Roman Bold + STIX Math
+- Serif Bold + STIX Math (Times New Roman with cross-platform serif fallbacks)
 - 184-198 mm two-column print canvas width at 600 DPI
 - Open top/right spines, thin #8D9FA8 spines (lw=0.75), #F3F6F8 tinted panels with white gridlines
   or clean horizontal panels with alternating #F2F5F7 / #F4E6EB borderless washes
@@ -11,10 +11,7 @@ Enforces:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-
-os.environ.setdefault("MPLCONFIGDIR", "D:/AntigravityWork/.cache/matplotlib")
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -46,10 +43,10 @@ C_PLUM = "#7A517D"       # Secondary ablation variant
 
 
 def apply_editorial_rc() -> None:
-    """Apply print-native Times New Roman Bold + STIX math editorial rcParams."""
+    """Apply print-native serif bold + STIX math editorial rcParams."""
     mpl.rcParams.update({
         "font.family": "serif",
-        "font.serif": ["Times New Roman"],
+        "font.serif": ["Times New Roman", "STIXGeneral", "Liberation Serif", "DejaVu Serif"],
         "mathtext.fontset": "stix",
         "font.weight": "bold",
         "axes.labelweight": "bold",
@@ -166,23 +163,46 @@ def enforce_qa_gates(fig: plt.Figure, min_pt: float = 9.0) -> None:
             assert not leg.get_frame_on(), f"Axes legend has frameon=True on {ax}!"
 
     min_found = 999.0
+    for leg in fig.legends:
+        if leg.get_visible():
+            for lt in leg.get_texts():
+                if lt.get_text().strip():
+                    fs = float(lt.get_fontsize())
+                    min_found = min(min_found, fs)
+                    assert fs >= min_pt - 1e-6, f"Fig legend font {fs} pt < {min_pt} pt on {lt.get_text()!r}"
     for ax in fig.axes:
+        if not ax.get_visible():
+            continue
         for p in ax.patches:
             assert not isinstance(p, FancyBboxPatch), f"Forbidden FancyBboxPatch found on {ax}!"
         for txt in ax.texts:
-            if not txt.get_text().strip():
+            if not txt.get_visible() or not txt.get_text().strip():
                 continue
             assert txt.get_bbox_patch() is None, f"Forbidden text bbox on: {txt.get_text()!r}"
             fs = float(txt.get_fontsize())
             min_found = min(min_found, fs)
             assert fs >= min_pt - 1e-6, f"Font size {fs} pt < {min_pt} pt on {txt.get_text()!r}"
-        for lbl in (ax.get_xticklabels() + ax.get_yticklabels() + [ax.xaxis.label, ax.yaxis.label, ax.title]):
-            if lbl.get_text().strip():
+        axis_labels: list[mpl.text.Text] = [ax.title]
+        if ax.xaxis.get_visible():
+            axis_labels.extend(ax.get_xticklabels())
+            axis_labels.append(ax.xaxis.label)
+        if ax.yaxis.get_visible():
+            axis_labels.extend(ax.get_yticklabels())
+            axis_labels.append(ax.yaxis.label)
+        for lbl in axis_labels:
+            if lbl.get_visible() and lbl.get_text().strip():
                 fs = float(lbl.get_fontsize())
                 min_found = min(min_found, fs)
                 assert fs >= min_pt - 1e-6, f"Axis/tick font {fs} pt < {min_pt} pt on {lbl.get_text()!r}"
+        leg = ax.get_legend()
+        if leg is not None and leg.get_visible():
+            for lt in leg.get_texts():
+                if lt.get_text().strip():
+                    fs = float(lt.get_fontsize())
+                    min_found = min(min_found, fs)
+                    assert fs >= min_pt - 1e-6, f"Legend font {fs} pt < {min_pt} pt on {lt.get_text()!r}"
     for txt in fig.texts:
-        if txt.get_text().strip():
+        if txt.get_visible() and txt.get_text().strip():
             assert txt.get_bbox_patch() is None, f"Forbidden fig text bbox on {txt.get_text()!r}"
             fs = float(txt.get_fontsize())
             min_found = min(min_found, fs)
@@ -227,12 +247,13 @@ def enforce_qa_gates(fig: plt.Figure, min_pt: float = 9.0) -> None:
             for xt, lbl in zip(ax.get_xticks(), ax.get_xticklabels()):
                 if xlo - 1e-9 <= xt <= xhi + 1e-9:
                     _collect(lbl)
+            _collect(ax.xaxis.label)
         if ax.yaxis.get_visible():
             for yt, lbl in zip(ax.get_yticks(), ax.get_yticklabels()):
                 if ylo - 1e-9 <= yt <= yhi + 1e-9:
                     _collect(lbl)
-        for lbl in [ax.xaxis.label, ax.yaxis.label, ax.title]:
-            _collect(lbl)
+            _collect(ax.yaxis.label)
+        _collect(ax.title)
         leg = ax.get_legend()
         if leg is not None and leg.get_visible():
             for lt in leg.get_texts():

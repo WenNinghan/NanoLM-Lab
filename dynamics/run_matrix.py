@@ -72,8 +72,10 @@ def multiset_fingerprint(blocks: list[tuple[str, int]]) -> str:
 
 
 def should_log_probe(step_num: int) -> bool:
-    """Log every 20 steps, and every 5 steps around transitions [190..230] and [790..840]."""
+    """Log every 20 steps, every 5 steps around transitions, plus immediate post-switch steps."""
     if step_num % 20 == 0:
+        return True
+    if step_num in (201, 202, 203, 801, 802, 803):
         return True
     if (190 <= step_num <= 230 or 790 <= step_num <= 840) and step_num % 5 == 0:
         return True
@@ -150,6 +152,8 @@ def run_single_experiment(
 
     cursor = 0
     total_tokens = 0
+    eval_wall_s = 0.0
+    probe_wall_s = 0.0
     torch.cuda.synchronize()
     wall_start = time.perf_counter()
 
@@ -197,7 +201,13 @@ def run_single_experiment(
         target_frac /= float(BLOCKS_PER_STEP)
 
         log_probe = should_log_probe(cur_step)
-        prev_snap = snapshot_trunk(model) if log_probe else None
+        prev_snap = None
+        if log_probe:
+            torch.cuda.synchronize()
+            t_p0 = time.perf_counter()
+            prev_snap = snapshot_trunk(model)
+            torch.cuda.synchronize()
+            probe_wall_s += time.perf_counter() - t_p0
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
         optimizer.step()
@@ -205,7 +215,11 @@ def run_single_experiment(
             ema.update(model)
 
         if log_probe:
+            torch.cuda.synchronize()
+            t_p1 = time.perf_counter()
             probes = compute_probes(model, optimizer, prev_snap, probe_idx)
+            torch.cuda.synchronize()
+            probe_wall_s += time.perf_counter() - t_p1
             probe_trajectory.append({
                 "step": cur_step,
                 "lr": round(lr, 7),
@@ -216,8 +230,12 @@ def run_single_experiment(
             })
 
         if cur_step in VAL_TRAJ_STEPS:
+            torch.cuda.synchronize()
+            t_ev = time.perf_counter()
             gv = evaluate_shard(model, gen_val_ds, batch_size=32, device=device, max_blocks=2048, bytes_per_token=gen_bpt)
             tv = evaluate_shard(model, tgt_val_ds, batch_size=32, device=device, max_blocks=2048, bytes_per_token=tgt_bpt)
+            torch.cuda.synchronize()
+            eval_wall_s += time.perf_counter() - t_ev
             val_trajectory.append({
                 "step": cur_step,
                 "gen_loss": round(gv["loss"], 5),
@@ -231,7 +249,8 @@ def run_single_experiment(
             )
 
     torch.cuda.synchronize()
-    wall_s = time.perf_counter() - wall_start
+    total_wall_s = time.perf_counter() - wall_start
+    train_wall_s = max(total_wall_s - eval_wall_s - probe_wall_s, 1e-6)
 
     # High-precision final evaluation (raw vs EMA) on 5,760 blocks = 1,474,560 tokens per domain
     final_raw_gen = evaluate_shard(
@@ -257,8 +276,12 @@ def run_single_experiment(
         "schedule": sched_type,
         "seed": seed,
         "multiset_sha256": fp,
-        "wall_seconds": round(wall_s, 2),
-        "tokens_per_sec": round(total_tokens / wall_s, 1),
+        "wall_seconds": round(train_wall_s, 2),
+        "train_wall_seconds": round(train_wall_s, 2),
+        "eval_wall_seconds": round(eval_wall_s, 2),
+        "probe_wall_seconds": round(probe_wall_s, 2),
+        "total_wall_seconds": round(total_wall_s, 2),
+        "tokens_per_sec": round(total_tokens / train_wall_s, 1),
         "final_raw": {
             "gen_loss": round(final_raw_gen["loss"], 5),
             "gen_bpb": round(final_raw_gen["bpb"], 5),
@@ -279,7 +302,7 @@ def run_single_experiment(
         "probe_trajectory": probe_trajectory,
     }
     print(
-        f"  DONE {name} in {wall_s:.1f}s ({total_tokens/wall_s:,.0f} tok/s) | "
+        f"  DONE {name} in {train_wall_s:.1f}s train / {total_wall_s:.1f}s total ({total_tokens / train_wall_s:,.0f} tok/s) | "
         f"RAW(gen={result['final_raw']['gen_loss']:.4f}, tgt={result['final_raw']['tgt_loss']:.4f}) | "
         f"EMA(gen={result['final_ema']['gen_loss']:.4f}, tgt={result['final_ema']['tgt_loss']:.4f})"
     )

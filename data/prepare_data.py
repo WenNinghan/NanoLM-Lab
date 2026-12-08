@@ -23,7 +23,15 @@ EOS_ID = 1
 PAD_ID = 2
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CACHE_DIR = Path("D:/AntigravityWork/.cache/huggingface/hub")
+
+
+def get_default_hf_cache_dir() -> Path:
+    """Resolve HuggingFace Hub cache directory from env vars or standard user cache."""
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"])
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]) / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
 
 
 def iter_smoke_documents(domain: str, num_docs: int, seed: int) -> Iterator[str]:
@@ -77,51 +85,37 @@ def iter_smoke_documents(domain: str, num_docs: int, seed: int) -> Iterator[str]
 
 
 def download_parquet_with_fallback(repo_id: str, filename: str, cache_dir: Path) -> Path:
-    """Download a parquet shard via hf-mirror directly first, falling back to default proxy."""
+    """Download a parquet shard using configured HF_ENDPOINT (default huggingface.co) with mirror fallback."""
     from huggingface_hub import hf_hub_download
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    saved_env = {
-        k: os.environ.get(k)
-        for k in ("HF_ENDPOINT", "NO_PROXY", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY")
-    }
+    primary_endpoint = os.environ.get("HF_ENDPOINT", "").strip() or "https://huggingface.co"
+    fallback_endpoint = (
+        "https://huggingface.co" if "hf-mirror" in primary_endpoint else "https://hf-mirror.com"
+    )
 
     try:
-        # Attempt 1: direct connection to hf-mirror.com bypassing local proxy if desired
-        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
-        os.environ["NO_PROXY"] = "hf-mirror.com,cdn-lfs.hf-mirror.com,huggingface.co"
-        try:
-            path_str = hf_hub_download(
-                repo_id=repo_id,
-                filename=filename,
-                repo_type="dataset",
-                cache_dir=str(cache_dir),
-                endpoint="https://hf-mirror.com",
-            )
-            return Path(path_str)
-        except Exception as err_direct:
-            print(f"[warn] Direct hf-mirror download failed for {repo_id}/{filename}: {err_direct}")
-            # Attempt 2: restore proxy settings and try official endpoint
-            for k, v in saved_env.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
-            os.environ["HF_ENDPOINT"] = "https://huggingface.co"
-            path_str = hf_hub_download(
-                repo_id=repo_id,
-                filename=filename,
-                repo_type="dataset",
-                cache_dir=str(cache_dir),
-                endpoint="https://huggingface.co",
-            )
-            return Path(path_str)
-    finally:
-        for k, v in saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        path_str = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            repo_type="dataset",
+            cache_dir=str(cache_dir),
+            endpoint=primary_endpoint,
+        )
+        return Path(path_str)
+    except Exception as err_primary:
+        print(
+            f"[warn] Download via {primary_endpoint} failed for {repo_id}/{filename}: {err_primary}; "
+            f"falling back to {fallback_endpoint}"
+        )
+        path_str = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            repo_type="dataset",
+            cache_dir=str(cache_dir),
+            endpoint=fallback_endpoint,
+        )
+        return Path(path_str)
 
 
 def iter_parquet_texts(parquet_paths: list[Path], batch_size: int = 1024) -> Iterator[str]:
@@ -302,7 +296,7 @@ def prepare_smoke(args: argparse.Namespace) -> None:
 def prepare_full(args: argparse.Namespace) -> None:
     out_dir = PROJECT_ROOT / "data" / "processed"
     out_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = Path(os.environ.get("HF_HUB_CACHE", str(DEFAULT_CACHE_DIR)))
+    cache_dir = get_default_hf_cache_dir()
 
     print("[full] Fetching TinyStories & FineWeb-Edu parquet shards...")
     ts_train_pq = download_parquet_with_fallback(
@@ -326,10 +320,12 @@ def prepare_full(args: argparse.Namespace) -> None:
         cache_dir,
     )
 
-    # Balanced ~50 MB character budget per distribution for BPE training
+    # Balanced ~50 MB character budget per distribution for BPE training.
+    # Strictly sample from TRAINING shards only (fw_shard1_pq & ts_train_pq) so both
+    # general_val (fw_shard0_pq) and target_val (ts_val_pq) have zero tokenizer leakage.
     tok_char_budget = 50_000_000
-    print("[full] Collecting balanced 50/50 corpus for ByteLevel BPE training...")
-    fw_tok_texts = collect_char_budget(iter_parquet_texts([fw_shard0_pq]), tok_char_budget)
+    print("[full] Collecting balanced 50/50 train-only corpus for ByteLevel BPE training...")
+    fw_tok_texts = collect_char_budget(iter_parquet_texts([fw_shard1_pq]), tok_char_budget)
     ts_tok_texts = collect_char_budget(iter_parquet_texts([ts_train_pq]), tok_char_budget)
 
     tokenizer = train_bytelevel_bpe(
@@ -375,8 +371,8 @@ def prepare_full(args: argparse.Namespace) -> None:
     stats = {
         "mode": "full",
         "sources": {
-            "general": "karpathy/fineweb-edu-100b-shuffle (val=shard_00000, train=shard_00001)",
-            "target": "roneneldan/TinyStories (val=validation-00000, train=train-00000)",
+            "general": "karpathy/fineweb-edu-100b-shuffle (val=shard_00000, train+bpe=shard_00001)",
+            "target": "roneneldan/TinyStories (val=validation-00000, train+bpe=train-00000)",
         },
         "requested_vocab_size": int(args.vocab_size),
         "actual_vocab_size": int(tokenizer.get_vocab_size()),
@@ -397,9 +393,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare general + target binary token shards.")
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--vocab-size", type=int, default=8192)
-    parser.add_argument("--general-tokens", type=int, default=50_000_000)
-    parser.add_argument("--target-tokens", type=int, default=15_000_000)
-    parser.add_argument("--val-tokens", type=int, default=2_000_000)
+    parser.add_argument("--general-tokens", type=int, default=20_000_000)
+    parser.add_argument("--target-tokens", type=int, default=20_000_000)
+    parser.add_argument("--val-tokens", type=int, default=1_500_000)
     return parser.parse_args()
 
 

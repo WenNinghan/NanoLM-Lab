@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
-import os
 import statistics
 import sys
 from pathlib import Path
-
-os.environ.setdefault("MPLCONFIGDIR", "D:/AntigravityWork/.cache/matplotlib")
 
 import matplotlib
 matplotlib.use("Agg")
@@ -25,10 +23,35 @@ DOCS_DIR = ROOT / "docs"
 SYS_DIR = ROOT / "systems"
 DYN_DIR = ROOT / "dynamics"
 ASSETS_DIR = ROOT / "assets"
-MIRROR_DIR = Path(r"G:\AI项目\全项目顶刊论文图合集\NanoLM-Lab")
 
 
-def build_task_a_figure() -> None:
+def compute_pareto_frontier(points: dict[str, tuple[float, float]]) -> list[str]:
+    """Compute exact non-dominated minimization Pareto frontier ordered by ascending x.
+
+    A point (x_j, y_j) is dominated if there exists (x_i, y_i) with
+    x_i <= x_j, y_i <= y_j, and at least one strict inequality.
+    """
+    ordered = sorted(points.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+    frontier: list[str] = []
+    best_y = float("inf")
+    prev_x: float | None = None
+    for label, (x, y) in ordered:
+        if y < best_y - 1e-12:
+            if prev_x is not None and abs(x - prev_x) <= 1e-12:
+                # Same x with strictly smaller y dominates the previous point at that x
+                frontier[-1] = label
+            else:
+                frontier.append(label)
+            best_y = y
+            prev_x = x
+    return frontier
+
+
+def _mirror_target(mirror_dir: Path | None, name: str) -> Path | None:
+    return (mirror_dir / name) if mirror_dir is not None else None
+
+
+def build_task_a_figure(mirror_dir: Path | None = None) -> None:
     d = json.loads((DOCS_DIR / "task_a_train_results.json").read_text(encoding="utf-8"))
     r2 = d["rung2"]
     hist = d["rung4"]["val_history"]
@@ -45,9 +68,13 @@ def build_task_a_figure() -> None:
     losses_r2 = r2["losses"]
     ax_a.plot(steps_r2, losses_r2, "-o", color=es.C_BURGUNDY, lw=1.9, markersize=4.5, label="Loss trajectory")
     ax_a.axhline(0.02, color=es.REF_LINE, ls="--", lw=1.1, label="Pass threshold (0.02)")
+
+    plateau_idx = steps_r2.index(50) if 50 in steps_r2 else min(2, len(steps_r2) - 1)
+    plateau_step = steps_r2[plateau_idx]
+    plateau_loss = losses_r2[plateau_idx]
     ax_a.annotate(
-        "Unigram plateau (~5.0)",
-        xy=(50, 4.99),
+        f"Unigram plateau (~{plateau_loss:.1f})",
+        xy=(plateau_step, plateau_loss),
         xytext=(78, 6.35),
         fontsize=9.0,
         color=es.INK,
@@ -55,7 +82,7 @@ def build_task_a_figure() -> None:
     )
     ax_a.annotate(
         f"Final = {losses_r2[-1]:.4f}",
-        xy=(249, losses_r2[-1]),
+        xy=(steps_r2[-1], losses_r2[-1]),
         xytext=(142, 1.55),
         fontsize=9.0,
         color=es.C_BURGUNDY,
@@ -101,10 +128,10 @@ def build_task_a_figure() -> None:
     ax_b_r.set_ylabel("Bits per byte (BPB)", color=es.C_TEAL)
 
     name = "task_a_pretraining_and_sanity.png"
-    es.save_editorial_png(fig, ASSETS_DIR / name, MIRROR_DIR / name)
+    es.save_editorial_png(fig, ASSETS_DIR / name, _mirror_target(mirror_dir, name))
 
 
-def build_inference_figure() -> None:
+def build_inference_figure(mirror_dir: Path | None = None) -> None:
     inf = json.loads((SYS_DIR / "results_inference.json").read_text(encoding="utf-8"))
     b16_kv = json.loads((SYS_DIR / "results_kv_b16.json").read_text(encoding="utf-8"))
 
@@ -126,7 +153,7 @@ def build_inference_figure() -> None:
     ax_a.plot(lens_b16, sp_b16, "-o", color=es.C_TEAL, lw=2.1, markersize=4.8, label=r"$B=16$ Eager (compute exposed)")
     ax_a.axhline(1.0, color=es.REF_LINE, ls=":", lw=1.0)
 
-    offsets_b16 = [(-4, 12), (8, 9), (0, 9), (-12, 8)]
+    offsets_b16 = [(4, 12), (8, 9), (-12, 10), (-14, 8)]
     for (x, y), (dx, dy) in zip(zip(lens_b16, sp_b16), offsets_b16):
         ax_a.annotate(f"{y:.2f}x", (x, y), textcoords="offset points", xytext=(dx, dy),
                       ha="center", fontsize=9.0, color=es.C_TEAL)
@@ -135,21 +162,22 @@ def build_inference_figure() -> None:
         ax_a.annotate(f"{y:.2f}x", (x, y), textcoords="offset points", xytext=(dx, dy),
                       ha="center", fontsize=9.0, color=es.C_BURGUNDY)
 
+    max_sp = max(max(sp_b16), max(sp_b1))
     ax_a.set_xticks(lens_b16)
     ax_a.set_xlim(60, 1100)
-    ax_a.set_ylim(-2.2, 26.5)
+    ax_a.set_ylim(-2.4, max(26.5, max_sp * 1.18))
     ax_a.set_xlabel("Total sequence length (prompt + 64 tokens)")
     ax_a.set_ylabel("Speedup (full / KV cache)")
     ax_a.legend(loc="upper left", fontsize=9.0, handlelength=1.5)
 
     # (b) Overhead -> DRAM BW crossover
     es.style_panel_tinted(ax_b)
-    es.add_panel_header(ax_b, "b", r"Decode crossover ($B=1$, L2 = 24 MB)", x_title=0.108, y=1.035)
+    es.add_panel_header(ax_b, "b", r"Decode crossover ($B=1$, L2 = 24 MiB)", x_title=0.108, y=1.035)
 
     scales = inf["exp2_scale_crossover"]
     x_pos = np.arange(len(scales))
     eager_bw = [s["b1"]["eager_implied_bw_gbs"] for s in scales]
-    graph_bw = [s["b1"]["graph_implied_bw_gbs"] for s in scales]
+    graph_bw = [s["b1"].get("graph_hw_bw_gbs", s["b1"]["graph_implied_bw_gbs"]) for s in scales]
     eager_ms = [s["b1"]["eager_ms"] for s in scales]
     int8_ms = [s["b1"]["unfused_int8_eager_ms"] for s in scales]
     graph_ms = [s["b1"]["graph_ms"] for s in scales]
@@ -157,21 +185,21 @@ def build_inference_figure() -> None:
 
     bar_w = 0.28
     h_b1 = ax_b.bar(x_pos - bar_w / 2, eager_bw, width=bar_w, color=es.C_SLATE, alpha=0.85, label="Eager BW")
-    h_b2 = ax_b.bar(x_pos + bar_w / 2, graph_bw, width=bar_w, color=es.C_TEAL, alpha=0.92, label="Graph BW")
+    h_b2 = ax_b.bar(x_pos + bar_w / 2, graph_bw, width=bar_w, color=es.C_TEAL, alpha=0.92, label="Graph HW BW")
     h_l0 = ax_b.axhline(dram_ceil, color=es.C_CHARCOAL, ls="--", lw=1.2, label=f"DRAM peak ({dram_ceil:.1f})")
 
     ax_b.set_xticks(x_pos)
     ax_b.set_xticklabels([f"{s['n_params']/1e6:.1f}M\n({s['weight_mb_bf16']:.0f} MB)" for s in scales])
-    ax_b.set_ylim(0, 148)
-    ax_b.set_ylabel("Implied bandwidth (GB/s)")
-    ax_b.set_xlabel("Model size (bf16 weight footprint)")
+    ax_b.set_ylim(0, max(148.0, max(graph_bw) * 1.25))
+    ax_b.set_ylabel("Hardware bandwidth (GB/s)")
+    ax_b.set_xlabel("Model size (bf16 decimal MB)")
 
     ax_b_r = ax_b.twinx()
     es.style_twin_right_axis(ax_b_r, color=es.C_BLUE)
     (h_l1,) = ax_b_r.plot(x_pos, int8_ms, "--^", color=es.C_BRONZE, lw=1.5, markersize=4.5, label="Unfused INT8 ms")
     (h_l2,) = ax_b_r.plot(x_pos, eager_ms, ":s", color=es.C_BURGUNDY, lw=1.6, markersize=4.2, label="Eager ms/tok")
     (h_l3,) = ax_b_r.plot(x_pos, graph_ms, "-o", color=es.C_BLUE, lw=1.9, markersize=4.5, label="Graph ms/tok")
-    ax_b_r.set_ylim(0, 26)
+    ax_b_r.set_ylim(0, max(26.0, max(int8_ms) * 1.15))
     ax_b_r.set_ylabel("Decode latency (ms/tok)", color=es.C_BLUE)
 
     # Frameless 3-col figure legend cleanly above panel (b) header
@@ -181,10 +209,10 @@ def build_inference_figure() -> None:
                ncol=3, fontsize=9.0, columnspacing=0.9, handlelength=1.4, frameon=False)
 
     name = "inference_kv_cache_and_roofline.png"
-    es.save_editorial_png(fig, ASSETS_DIR / name, MIRROR_DIR / name)
+    es.save_editorial_png(fig, ASSETS_DIR / name, _mirror_target(mirror_dir, name))
 
 
-def build_task_b_trajectories() -> None:
+def build_task_b_trajectories(mirror_dir: Path | None = None) -> None:
     b1 = json.loads((DYN_DIR / "results_matrix.json").read_text(encoding="utf-8"))
     b2 = json.loads((DYN_DIR / "results_phase_b2.json").read_text(encoding="utf-8"))
     runs = {r["name"]: r for r in (b1["runs"] + b2["runs"])}
@@ -245,20 +273,20 @@ def build_task_b_trajectories() -> None:
     )
 
     name = "task_b_loss_trajectories.png"
-    es.save_editorial_png(fig, ASSETS_DIR / name, MIRROR_DIR / name)
+    es.save_editorial_png(fig, ASSETS_DIR / name, _mirror_target(mirror_dir, name))
 
 
-def build_pareto_and_ema_figure() -> None:
+def build_pareto_and_ema_figure(mirror_dir: Path | None = None) -> None:
     b1 = json.loads((DYN_DIR / "results_matrix.json").read_text(encoding="utf-8"))
     b2 = json.loads((DYN_DIR / "results_phase_b2.json").read_text(encoding="utf-8"))
     runs = {r["name"]: r for r in (b1["runs"] + b2["runs"])}
 
     es.apply_editorial_rc()
     fig = plt.figure(figsize=(194.0 * es.MM, 96.0 * es.MM))
-    ax_a = fig.add_axes([0.072, 0.155, 0.400, 0.655])
-    ax_b = fig.add_axes([0.655, 0.155, 0.315, 0.655])
+    ax_a = fig.add_axes([0.072, 0.155, 0.390, 0.655])
+    ax_b = fig.add_axes([0.675, 0.155, 0.295, 0.655])
 
-    # (a) Dual-domain Pareto frontier
+    # (a) Dual-domain Pareto frontier (true non-dominated front computed dynamically)
     es.style_panel_tinted(ax_a)
     es.add_panel_header(ax_a, "a", "Dual-domain trade-off (step 1000)", x_title=0.102, y=1.035)
 
@@ -291,33 +319,32 @@ def build_pareto_and_ema_figure() -> None:
             arrowprops={"arrowstyle": "-", "color": color, "alpha": 0.55, "lw": 0.8},
         )
 
-    frontier_keys = ["Target-First + WSD", "Uniform + WSD", "Target-Blend + WSD", "DelayWSD(920)", "Last + Const"]
+    frontier_keys = compute_pareto_frontier(pts)
     fx = [pts[k][0] for k in frontier_keys]
     fy = [pts[k][1] for k in frontier_keys]
-    # Include only non-dominated front
     ax_a.plot(fx, fy, color=es.C_TEAL, lw=1.3, ls="--", alpha=0.85, zorder=3)
     ax_a.set_xlim(4.15, 6.20)
     ax_a.set_ylim(2.02, 4.65)
     ax_a.set_xlabel(r"$\mathrm{Val}_{\mathrm{General}}$ loss (nats, lower is better)")
     ax_a.set_ylabel(r"$\mathrm{Val}_{\mathrm{Target}}$ loss (nats, lower is better)")
 
-    # (b) Horizontal dumbbell EMA bias audit
+    # (b) Horizontal dumbbell EMA bias audit (explicit seed labels)
     es.style_panel_horizontal(ax_b)
-    es.add_panel_header(ax_b, "b", "Iterate averaging audit", x_title=0.125, y=1.035)
+    es.add_panel_header(ax_b, "b", "Iterate averaging audit", x_title=0.135, y=1.035)
 
     rows = [
-        ("Uniform + WSD", runs["uniform_wsd_s42"]["final_raw"]["tgt_loss"], runs["uniform_wsd_s42"]["final_ema"]["tgt_loss"], None),
-        ("Uniform + Const", runs["uniform_const_s42"]["final_raw"]["tgt_loss"], runs["uniform_const_s42"]["final_ema"]["tgt_loss"], None),
-        ("Target-Last + WSD", runs["target_last_wsd_s42"]["final_raw"]["tgt_loss"], runs["target_last_wsd_s42"]["final_ema"]["tgt_loss"], None),
-        ("Target-Last + Const", runs["target_last_const_s137"]["final_raw"]["tgt_loss"], runs["target_last_const_s137"]["final_ema_800"]["tgt_loss"], runs["target_last_const_s137"]["final_ema_950"]["tgt_loss"]),
-        ("DelayWSD(920)", runs["target_last_delayed_wsd_s42"]["final_raw"]["tgt_loss"], runs["target_last_delayed_wsd_s42"]["final_ema_800"]["tgt_loss"], runs["target_last_delayed_wsd_s42"]["final_ema_950"]["tgt_loss"]),
-        ("Target-Blend + WSD", runs["target_blend_wsd_s42"]["final_raw"]["tgt_loss"], runs["target_blend_wsd_s42"]["final_ema_800"]["tgt_loss"], runs["target_blend_wsd_s42"]["final_ema_950"]["tgt_loss"]),
+        ("Uniform + WSD (s42)", runs["uniform_wsd_s42"]["final_raw"]["tgt_loss"], runs["uniform_wsd_s42"]["final_ema"]["tgt_loss"], None),
+        ("Uniform + Const (s42)", runs["uniform_const_s42"]["final_raw"]["tgt_loss"], runs["uniform_const_s42"]["final_ema"]["tgt_loss"], None),
+        ("Target-Last + WSD (s42)", runs["target_last_wsd_s42"]["final_raw"]["tgt_loss"], runs["target_last_wsd_s42"]["final_ema"]["tgt_loss"], None),
+        ("Target-Last + Const (s137)", runs["target_last_const_s137"]["final_raw"]["tgt_loss"], runs["target_last_const_s137"]["final_ema_800"]["tgt_loss"], runs["target_last_const_s137"]["final_ema_950"]["tgt_loss"]),
+        ("DelayWSD(920) (s42)", runs["target_last_delayed_wsd_s42"]["final_raw"]["tgt_loss"], runs["target_last_delayed_wsd_s42"]["final_ema_800"]["tgt_loss"], runs["target_last_delayed_wsd_s42"]["final_ema_950"]["tgt_loss"]),
+        ("Target-Blend + WSD (s42)", runs["target_blend_wsd_s42"]["final_raw"]["tgt_loss"], runs["target_blend_wsd_s42"]["final_ema_800"]["tgt_loss"], runs["target_blend_wsd_s42"]["final_ema_950"]["tgt_loss"]),
     ]
     rows_rev = list(reversed(rows))
     yi = np.arange(len(rows_rev))
 
     for i, (r_lbl, v_raw, v_e800, v_e950) in enumerate(rows_rev):
-        bg = es.HERO_WASH if r_lbl == "Target-Last + Const" else (es.ROW_STRIPE if i % 2 == 1 else "white")
+        bg = es.HERO_WASH if r_lbl.startswith("Target-Last + Const") else (es.ROW_STRIPE if i % 2 == 1 else "white")
         ax_b.axhspan(i - 0.42, i + 0.42, color=bg, zorder=0)
         vals = [v for v in (v_raw, v_e800, v_e950) if v is not None]
         ax_b.plot([min(vals), max(vals)], [i, i], color=es.SPINE, lw=1.4, zorder=2)
@@ -329,7 +356,7 @@ def build_pareto_and_ema_figure() -> None:
     h3 = ax_b.scatter(v950, y950, color=es.C_TEAL, marker="D", s=44, zorder=6, label="Late EMA [950..1000]")
 
     ax_b.set_yticks(yi)
-    ax_b.set_yticklabels([r[0] for r in rows_rev], fontsize=9.2)
+    ax_b.set_yticklabels([r[0] for r in rows_rev], fontsize=9.0)
     ax_b.set_xlim(2.42, 2.79)
     ax_b.set_xticks([2.45, 2.55, 2.65, 2.75])
     ax_b.set_xlabel(r"Final $\mathrm{Val}_{\mathrm{Target}}$ loss (nats)")
@@ -347,10 +374,10 @@ def build_pareto_and_ema_figure() -> None:
     )
 
     name = "task_b_pareto_and_ema_audit.png"
-    es.save_editorial_png(fig, ASSETS_DIR / name, MIRROR_DIR / name)
+    es.save_editorial_png(fig, ASSETS_DIR / name, _mirror_target(mirror_dir, name))
 
 
-def build_transition_probes_figure() -> None:
+def build_transition_probes_figure(mirror_dir: Path | None = None) -> None:
     b1 = json.loads((DYN_DIR / "results_matrix.json").read_text(encoding="utf-8"))
     b2 = json.loads((DYN_DIR / "results_phase_b2.json").read_text(encoding="utf-8"))
     runs = {r["name"]: r for r in (b1["runs"] + b2["runs"])}
@@ -408,17 +435,30 @@ def build_transition_probes_figure() -> None:
     )
 
     name = "task_b_transition_probes.png"
-    es.save_editorial_png(fig, ASSETS_DIR / name, MIRROR_DIR / name)
+    es.save_editorial_png(fig, ASSETS_DIR / name, _mirror_target(mirror_dir, name))
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate all 5 600-DPI editorial PNG figures.")
+    parser.add_argument(
+        "--mirror-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to mirror generated PNG figures into.",
+    )
+    return parser.parse_args()
 
 
 def main() -> None:
+    args = parse_args()
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-    MIRROR_DIR.mkdir(parents=True, exist_ok=True)
-    build_task_a_figure()
-    build_inference_figure()
-    build_task_b_trajectories()
-    build_pareto_and_ema_figure()
-    build_transition_probes_figure()
+    if args.mirror_dir is not None:
+        args.mirror_dir.mkdir(parents=True, exist_ok=True)
+    build_task_a_figure(args.mirror_dir)
+    build_inference_figure(args.mirror_dir)
+    build_task_b_trajectories(args.mirror_dir)
+    build_pareto_and_ema_figure(args.mirror_dir)
+    build_transition_probes_figure(args.mirror_dir)
 
 
 if __name__ == "__main__":

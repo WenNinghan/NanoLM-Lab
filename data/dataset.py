@@ -38,6 +38,18 @@ class MemmapShardDataset:
     def __len__(self) -> int:
         return self.n_blocks
 
+    def close(self) -> None:
+        """Explicitly release underlying memory-mapped file handle (important on Windows)."""
+        mmap_obj = getattr(self.tokens, "_mmap", None)
+        if mmap_obj is not None:
+            mmap_obj.close()
+
+    def __enter__(self) -> MemmapShardDataset:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def get_block(self, block_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         if not (0 <= block_idx < self.n_blocks):
             raise IndexError(f"block_idx {block_idx} out of range [0, {self.n_blocks})")
@@ -70,6 +82,10 @@ class ExactMultisetSchedule:
         data_seed: int = 42,
         order_seed: int = 42,
     ) -> None:
+        if n_general_blocks < 0 or n_target_blocks < 0:
+            raise ValueError(
+                f"Block counts must be non-negative, got general={n_general_blocks}, target={n_target_blocks}."
+            )
         if n_general_blocks > n_general_avail:
             raise ValueError(
                 f"Requested {n_general_blocks} general blocks, only {n_general_avail} available."
@@ -126,8 +142,10 @@ class ExactMultisetSchedule:
             n_s2_gen = len(t_shuf) - n_s2_tgt
             if n_s2_gen > len(g_shuf):
                 raise ValueError("Not enough general blocks for 50/50 stage-2 target_blend.")
-            stage1 = g_shuf[:-n_s2_gen] + t_shuf[:-n_s2_tgt]
-            stage2 = g_shuf[-n_s2_gen:] + t_shuf[-n_s2_tgt:]
+            g_split = len(g_shuf) - n_s2_gen
+            t_split = len(t_shuf) - n_s2_tgt
+            stage1 = g_shuf[:g_split] + t_shuf[:t_split]
+            stage2 = g_shuf[g_split:] + t_shuf[t_split:]
             s1_perm = rng_order.permutation(len(stage1))
             s2_perm = rng_order.permutation(len(stage2))
             self._ordered = [stage1[i] for i in s1_perm] + [stage2[i] for i in s2_perm]

@@ -16,7 +16,15 @@ def cross_entropy_fwd_bwd(
     targets: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Mean cross-entropy loss and gradient dL/d(logits) = (probs - one_hot) / N."""
+    if logits.ndim != 2:
+        raise ValueError(f"logits must be 2D [N, V], got shape {tuple(logits.shape)}")
+    if targets.ndim != 1 or targets.shape[0] != logits.shape[0]:
+        raise ValueError(
+            f"targets must be 1D [N] matching logits batch {logits.shape[0]}, got shape {tuple(targets.shape)}"
+        )
     n = logits.shape[0]
+    if n <= 0:
+        raise ValueError("logits batch dimension N must be positive.")
     row_idx = torch.arange(n, device=logits.device)
 
     z_max = logits.max(dim=-1, keepdim=True).values
@@ -46,7 +54,7 @@ def rmsnorm_fwd_bwd(
     out = x_norm * weight
 
     reduce_dims = tuple(range(x.ndim - 1))
-    d_weight = (d_out * x_norm).sum(dim=reduce_dims)
+    d_weight = (d_out * x_norm).sum(dim=reduce_dims) if reduce_dims else (d_out * x_norm).clone()
 
     d_x_norm = d_out * weight
     # Second term couples coordinates through rms(x) in the denominator

@@ -7,7 +7,7 @@ name = "nanolm-lab"
 version = "0.1.0"
 description = "From-scratch 17.3M Decoder-only LM, manual backward pass, KV-cache/CUDA-Graph roofline profiling, and controlled WSD pretraining dynamics"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.10"
 authors = [
     {name = "WenNinghan"}
@@ -36,4 +36,11 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
+where = ["."]
 include = ["nanolm*", "data*", "systems*", "dynamics*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+python_files = ["test_*.py"]
+addopts = "-v"

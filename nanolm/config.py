@@ -16,6 +16,7 @@ class ModelConfig:
     norm_eps: float = 1e-6
     rope_theta: float = 10000.0
     tie_weights: bool = True
+    use_fused_projections: bool = False
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_head != 0:

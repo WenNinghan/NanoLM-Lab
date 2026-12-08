@@ -42,7 +42,7 @@
 - **Observed Result** (`docs/task_a_train_results.json`):
   - **Rung 1**：`n_params_total = 17,308,032`（非嵌入 `14,162,304`）；`step0_val_loss = 9.07295`（vs `ln(8192) = 9.01091`）；静态权重+输入 `74.85 MB`，首步后含优化器状态 `415.59 MB`，**单步峰值显存 `2,235.89 MB`**。
   - **Rung 2**：单 Batch 在 149 步曾滞留 `0.09208`（见 `docs/debug_forensics.md` Bug #2），延至 249 步收于 **`0.000677`**。
-  - **Rung 4（1,200 步 / 19.66M tokens）**：总耗时 **`412.46s`**（`6.87 min`），实测吞吐 **`47,667.6 tok/s`**，达成算力 **`5.173 TFLOPS`**，**MFU（相对实测持续 `21.48 TFLOPS`）= `24.08%`**；全量 `target_val`（`1,499,904` tokens）最终 **`loss = 2.08545`**、**`BPB = 0.75033`**、**`PPL = 8.05`**；生成文本从 step 0 完全乱码演化为 step 1200 的基本通顺童话句式。
+  - **Rung 4（1,200 步 / 19.66M tokens）**：端到端总耗时 **`412.46s`**（`6.87 min`），表观吞吐 **`47,667.6 tok/s`**，达成算力 **`5.173 TFLOPS`**，表观 **MFU（相对实测持续 `21.48 TFLOPS`）= `24.08%`**（注：该归档运行计时包含约 `~53.7 s` 中途验证与采样开销，扣除后纯训练吞吐约 `~54.8k tok/s`、纯训练 **MFU ≈ `27.7%`**；后续已修复 `scripts/run_task_a.py` 与 `dynamics/run_*.py` 将纯训练步时间与验证/生成/探针耗时解耦）；全量 `target_val`（`1,499,904` tokens）最终 **`loss = 2.08545`**、**`BPB = 0.75033`**、**`PPL = 8.05`**；生成文本从 step 0 完全乱码演化为 step 1200 的基本通顺童话句式。
 - **Deviation Analysis**:
   - 吞吐与 MFU 均落在跑前预测区间内（`47.7k` vs `35k–65k`，`24.08%` vs `18%–33%`）；单步峰值显存（`2.24 GB`）略高于静态估测（`1.2–1.6 GB`），原因是 `F.cross_entropy` 内部将 `[32, 256, 8192]` `logits` 升为 `fp32` 并在反向同时驻留 `fp32 d_logits`（合计多出 ~537 MB 临时缓冲区）与 PyTorch CUDA caching allocator 预留。
 
@@ -57,20 +57,22 @@
     - 打开 `CUDAGraph` 消去启动开销后，`17M` 延迟应大幅下降（预期 **`> 2x–4x`**），但真正逼近 `~100–128 GB/s` DRAM 带宽上限要在 **`132M–269M`**（权重 `263–538 MB >> 24 MB` L2 Cache）才稳定显现。
     - **Unfused INT8 反向预测**：纯 PyTorch 未融合 `w_q.to(bf16) * scale` 每步额外分配并读写一遍 `bf16` 权重矩阵与更多小 kernel，预期比 Eager `bf16` **更慢**（`0.4x–0.85x`），用实测证明“无融合算子的 INT8 量化在推理中不能突破带宽墙”。
 - **Command**: `.\scripts\run_py.ps1 systems\benchmark_inference.py`
-- **Observed Result** (`systems/results_inference.json`):
-  - **Exp 1 (`17M, B=1, bf16, Eager`, 生成 64 tokens)**：
-    - `total_len=128`: Full `8.045` vs KV `8.095 ms/tok` (`0.99x`)
-    - `total_len=256`: Full `7.669` vs KV `8.992 ms/tok` (`0.85x`)
-    - `total_len=512`: Full `9.047` vs KV `8.115 ms/tok` (`1.11x`)
-    - `total_len=1024`: Full `7.200` vs KV `9.206 ms/tok` (`0.78x`)
-  - **Exp 2（跨尺度对比）**：
-    - `17M (33.0 MB)`: Prefill `9.40 TFLOPS (43.8%)` | `B=1` Eager `7.905ms` → Graph `0.716ms` (**`11.04x`**, `50.6 GB/s`), INT8 Eager `9.924ms` | `B=16` Graph `1.164ms` (`51.5 GB/s`)
-    - `56M (126.3 MB)`: Prefill `10.73 TFLOPS (49.9%)` | `B=1` Eager `12.474ms` → Graph `1.861ms` (**`6.70x`**, `73.3 GB/s`), INT8 Eager `13.847ms` | `B=16` Graph `2.701ms` (`72.5 GB/s`)
-    - `132M (311.6 MB)`: Prefill `10.92 TFLOPS (50.8%)` | `B=1` Eager `15.312ms` → Graph `3.653ms` (**`4.19x`**, `91.5 GB/s`), INT8 Eager `17.328ms` | `B=16` Graph `5.027ms` (`88.5 GB/s`)
-    - `269M (625.6 MB)`: Prefill `11.40 TFLOPS (53.1%)` | `B=1` Eager `18.402ms` → Graph `6.621ms` (**`2.78x`**, **`100.9 GB/s`**), INT8 Eager `22.894ms` | `B=16` Graph `8.572ms` (`98.7 GB/s`)
+- **Observed Result (Updated Remediation Re-run: Bidirectional Warmup + 5-Trial Median + Corrected Static-Graph 256-Slot HW BW + Exact Parameter Labels `17.3M / 66.2M / 163.3M / 328.0M`)** (`systems/results_inference.json`, `systems/results_kv_b16.json`):
+  - **Exp 1 (`17.3M, B=1, bf16, Eager`, 生成 64 tokens, 5 轮中位数)**：
+    - `total_len=128`: Full `8.997` vs KV `10.335 ms/tok` (`0.87x`)
+    - `total_len=256`: Full `8.257` vs KV `8.234 ms/tok` (`1.00x`)
+    - `total_len=512`: Full `8.864` vs KV `9.808 ms/tok` (`0.90x`)
+    - `total_len=1024`: Full `8.402` vs KV `9.810 ms/tok` (`0.86x`)
+  - **Exp 1 Follow-up (`17.3M, B=16, bf16, Eager`, 5 轮中位数)**：
+    - `total_len=128`: `0.90x` (`16.135 ms/step`) | `256`: `1.00x` (`15.685 ms/step`) | `512`: **`2.08x`** (`17.992 ms/step`) | `1024`: **`18.43x`** (`19.297 ms/step` vs Full `355.558 ms/step`)
+  - **Exp 2（跨尺度对比：十进制 MB / 二进制 MiB；静态 Graph 按 256 槽位核算硬件访存带宽，并对比有效算法带宽与 L2 冲刷）**：
+    - `17.3M (34.6 MB / 33.0 MiB)`: Prefill `12.29 TFLOPS (57.2%)` | `B=1` Eager `9.270ms` → Graph `0.895ms` (**`10.35x`**, HW `42.2 GB/s`, Algo `40.4 GB/s`, L2-flush `45.5 GB/s`), INT8 Eager `11.180ms` (`0.83x`) | `B=16` Graph `1.100ms` (HW `77.2 GB/s`, Algo `54.5 GB/s`)
+    - `66.2M (132.4 MB / 126.3 MiB)`: Prefill `12.98 TFLOPS (60.4%)` | `B=1` Eager `14.075ms` → Graph `1.975ms` (**`7.13x`**, HW `71.0 GB/s`, Algo `69.1 GB/s`, L2-flush `87.6 GB/s`), INT8 Eager `17.096ms` (`0.82x`) | `B=16` Graph `2.360ms` (HW `109.4 GB/s`, Algo `83.0 GB/s`)
+    - `163.3M (326.7 MB / 311.6 MiB)`: Prefill `13.09 TFLOPS (60.9%)` | `B=1` Eager `16.714ms` → Graph `3.067ms` (**`5.45x`**, HW `111.3 GB/s`, Algo `108.9 GB/s`, L2-flush `102.3 GB/s`), INT8 Eager `22.738ms` (`0.74x`) | `B=16` Graph `4.265ms` (HW `131.7 GB/s`, Algo `104.3 GB/s`)
+    - `328.0M (656.0 MB / 625.6 MiB)`: Prefill `13.57 TFLOPS (63.2%)` | `B=1` Eager `22.464ms` → Graph `5.204ms` (**`4.32x`**, HW **`130.6 GB/s`**, Algo `128.3 GB/s`, L2-flush `129.8 GB/s`), INT8 Eager `29.031ms` (`0.77x`) | `B=16` Graph `7.231ms` (HW **`142.9 GB/s`**, Algo `117.0 GB/s`)
 - **Deviation Analysis**:
-  - **Exp 1 强烈反直觉冲突（预测 `> 8x–15x` vs 实测 `0.78x`）**：这是纯正的体系结构课——在 `17M, B=1` 的 Windows Eager PyTorch 下，单步 CPU 侧发射 ~160 个小 kernel 的调度墙高达 `~7.5 ms`，而重算 `T=1024` tokens 仅需 `~37 GFLOPs`（GPU 计算 `< 3 ms`），被完全隐藏在 CPU 发射流水线内，因此 KV Cache 的 FLOPs 节省在 Eager 下完全无法体现为延迟下降。
-  - **Exp 2 完整验证拐点**：开启 `CUDAGraph` 后，`17M` 立降 `11.04x` 到 `0.716 ms`，但有效带宽仅 `50.6 GB/s`（受限于小矩阵效率与 L2/启动余量）；随着参数跨越 `24 MB` L2 到达 `269M (625.6 MB)`，有效读取带宽一路爬升至 **`100.9 GB/s`**（实测 `127.66 GB/s` DRAM 峰值的 ~79%），明确进入 **DRAM 带宽受限区**。Unfused INT8 在 4 个尺度上全部慢于 Eager bf16（`0.79x–0.90x`），完全印证反量化额外访存与 kernel 开销的预测。
+  - **Exp 1 强烈反直觉冲突（预测 `> 8x–15x` vs `B=1` 实测 `0.86x–1.00x`）**：在 `17.3M, B=1` 的 Windows Eager PyTorch 下，单步 CPU 侧发射 ~160 个小 kernel 的调度墙高达 `~8–10 ms`，完全隐藏了 GPU 计算量节省；增大到 `B=16` 后，`T=1024` 处暴露 `18.43x` 真实加速。
+  - **Exp 2 完整验证拐点（及修正 H2 带宽公式后的关键纠偏）**：早期脚本曾按 2 矩阵 FFN 误标模型规模为 `56M/132M/269M`（实为 `66.2M/163.3M/328.0M`），且错误复用 Eager `129` 槽位公式低估了静态 CUDA Graph 的 `B=16` 硬件带宽；按实际读取 `256` 槽位修正并复测后，全部 4 个尺度上 **`B=16` 硬件带宽均严格高于 `B=1`**（`328.0M B=16` 达 `142.9 GB/s`，`328.0M B=1` 冲刷 L2 前后分别为 `130.6` 与 `129.8 GB/s`，证实已彻底越过 `24 MiB` L2 进入 DRAM 带宽受限区），而 `HW` vs `Algo` 差值直接暴露了静态图满长填充的 `22.1%` 冗余 KV 读取开销。Unfused INT8 在 4 个尺度上全部慢于 Eager `bf16`（`0.74x–0.83x`），完全印证反量化额外访存与 kernel 开销的预测。
 
 ---
 
@@ -94,11 +96,11 @@
     - `Val_General`: `4.37524 ± 0.00573` (`1.6300 BPB`)
     - `Val_Target`: `2.63193 ± 0.00965` (`0.9469 BPB`)
   - **全 8 组汇总**：
-    - `target_last_wsd` (seeds `42, 137`): RAW `gen = 5.35459` (`+0.97936` 剧烈遗忘), `tgt = 2.58727` (`-0.04465 = -4.6σ`); EMA[800..1000] 反而使 `tgt` 恶化到 `2.7475`。
-    - `uniform_const_s42`: RAW `gen = 4.46010, tgt = 2.71438` → EMA[800..1000] **`gen = 4.37414, tgt = 2.64177`**（稳态下 EMA 追回超过 100% 的 WSD 收益）。
-    - **`target_last_const_s42`**: RAW **`tgt = 2.50906` (`0.90274 BPB`)**（**比 `target_last_wsd` 还低 `-0.0860` / `~9σ`!**），同时 `gen = 5.81780`；EMA[800..1000] `gen = 5.15548, tgt = 2.65141`。
+    - `target_last_wsd` (seeds `42, 137`): RAW `gen = 5.35459` (`+0.97936` 剧烈遗忘), `tgt = 2.58727` (`-0.04465`, pooled $t(3)=-4.833, p=0.0169$; Welch $t(2.02)=-4.665, p=0.0422$); EMA[800..1000] 反而使 `tgt` 恶化到 `2.74747`。
+    - `uniform_const_s42`: RAW `gen = 4.46010, tgt = 2.71438` → EMA[800..1000] **`gen = 4.37414, tgt = 2.64177`**（稳态下 EMA 追回 **`88.1%`** 的 `Val_Target` WSD 收益与 **`101.3%`** 的 `Val_General` WSD 收益）。
+    - **`target_last_const_s42`**: RAW **`tgt = 2.50906` (`0.90274 BPB`)**（搭配 `s137` 均值 `2.50796 ± 0.00155`，比 `target_last_wsd` 低 `-0.07931`, pooled $t(2)=-10.088, p=0.0097$），同时 `gen = 5.81780`；EMA[800..1000] `gen = 5.15548, tgt = 2.65141`。
     - `target_first_wsd_s42`: RAW `gen = 4.33063`, `tgt = 4.32734`（前 200 步学到的目标域知识在后 800 步被严重遗忘）。
-  - **Step 800 分布切换探针 (`target_last_wsd_s42`)**：`step 800 -> 805`，`grad_norm` 从 `0.6146` 骤跳 2.15× 至 `1.3231`（`const` 组达 `1.3795`），`rel_update_norm` 从 `0.005788` 跳升至 `0.006708`，`attn_entropy` 从 `3.207` 跳至 `3.341`，`adam_v_rms` 在 `800 -> 815` 翻倍（`4.65e-8 -> 9.55e-8`）。
+  - **Step 800 分布切换探针**：`target_last_wsd_s42` 在 `step 800 -> 805` 处 `grad_norm` 从 `0.6146` 骤跳 2.15× 至 `1.3231`（`target_last_const_s42` 从 `0.6088` 跳至 `1.3795`），`rel_update_norm` 从 `0.005788` 跳升至 `0.006708`，`attn_entropy` 从 `3.2073` 跳至 `3.3411`，`adam_v_rms` 在 `800 -> 815` 翻倍（`target_last_wsd_s42`: `4.65e-8 -> 9.55e-8`；`target_last_const_s42`: `4.58e-8 -> 1.03e-7`）。
 - **Deviation Analysis (H2 非平稳反转的三层诊断)**:
   - H2 在平稳混合下被完全证实，但在非平稳 `Target-Last` 下被 `8.9σ` 反转。初步拆出三个可检验层：
     1. **Measurement 偏差**：`0.99^200 = 13.4%`，在分布跃迁起点 800 初始化 EMA 会把旧盆地与跨盆地瞬态权重混入平均。
@@ -115,9 +117,9 @@
   3. **Mixture Curriculum 验证 (`target_blend_wsd_s42`, 同 SHA-256 多重集 `12.5% -> 50%` 混频退火)**：在保持严格相同 token 多重集前提下，阶段 2 保留 50% 通用数据回放预期能消除 `target_last_wsd` 所受 `+0.98 nats` 通用遗忘的 `>85%`（使 `Val_General` 回落至 `~4.4–4.5`），同时 `Val_Target` 仍显著优于 `Uniform+WSD`（`2.632`）。
 - **Command**: `.\scripts\run_py.ps1 dynamics\run_phase_b2.py`
 - **Observed Result** (`dynamics/results_phase_b2.json`, 同一 SHA-256 `34585faa...`):
-  1. **`target_last_const_s137`**：RAW `gen = 5.85083`, `tgt = 2.50687` (`0.90195 BPB`) — 与 `s42`（`2.50906`）高度一致，2 种子均值 `2.50797 ± 0.00155`；`EMA[800..1000, 0.99]` 为 `tgt = 2.64381`（恶化 `+0.137`），而 **`Late EMA[950..1000, 0.95]` 达到 `tgt = 2.45732`（`0.88412 BPB`）**，超越 RAW `0.0496 nats`、超越 `WSD(800)` 达 `0.130 nats (13.5σ)`。
-  2. **`target_last_delayed_wsd_s42`（`decay_start=920`）**：RAW `gen = 5.60770`, **`tgt = 2.48850`**（`0.89534 BPB`）——同时击败 `target_last_wsd_s42`（`2.59506`，低 `-0.1066 nats / 11σ`）和 RAW `target_last_const_s42`（`2.50906`），且通用遗忘（`5.608`）明显低于 `const`（`5.818`）。
-  3. **`target_blend_wsd_s42`（阶段 2 `12.5% → 50%` 上采样）**：RAW **`gen = 4.41300`** (`1.64405 BPB`), **`tgt = 2.59640`** (`0.93416 BPB`)——在保持完全相同 token 多重集下，相比 `target_last_wsd`（`gen = 5.3546, tgt = 2.5873`）把通用域遗忘从 `+0.979 nats` 压缩至仅 **`+0.038 nats`**（消除了 **`96.1%`** 的通用遗忘代价），而 `Val_Target` 仅相差 `0.009 nats`（`< 1σ`）。
+  1. **`target_last_const_s137`**：RAW `gen = 5.85083`, `tgt = 2.50687` (`0.90195 BPB`) — 与 `s42`（`2.50906`）高度一致，2 种子均值 `2.50796 ± 0.00155`（vs `target_last_wsd` 2 种子：pooled $t(2)=-10.088, p=0.0097$）；`EMA[800..1000, 0.99]` 为 `tgt = 2.64381`（恶化 `+0.137`），而 **`Late EMA[950..1000, 0.95]` 达到 `tgt = 2.45732`（`0.88412 BPB`）**，超越 RAW `0.0496 nats`、超越 `WSD(800)` 达 `0.130 nats`。
+  2. **`target_last_delayed_wsd_s42`（`decay_start=920`）**：RAW `gen = 5.60772`, **`tgt = 2.48849`**（`0.89534 BPB`）——显著优于 `Uniform+WSD`（pooled $t(2)=-12.879, p=0.0060$），点估计同时击败 `target_last_wsd_s42`（`2.59506`，`-0.10657 nats`；相对 2 种子 `Target-Last+WSD` 为 pooled $t(1)=-7.326, p=0.0864$）和 RAW `target_last_const_s42`（`2.50906`），且通用遗忘（`5.608`）明显低于 `const`（`5.818`），在双域 Pareto 图中严格支配 `Target-Last + Const`。
+  3. **`target_blend_wsd_s42`（阶段 2 `12.5% → 50%` 上采样）**：RAW **`gen = 4.41297`** (`1.64403 BPB`), **`tgt = 2.59641`** (`0.93417 BPB`)——在保持完全相同 token 多重集下，相比 `target_last_wsd`（`gen = 5.35459, tgt = 2.58727`）把通用域遗忘从 `+0.979 nats` 压缩至仅 **`+0.038 nats`**（消除了 **`96.1%`** 的通用遗忘代价）；但相对 3 种子 `Uniform+WSD`（`2.63193 ± 0.00965`）的 `-0.03552 nats` 目标域提升目前为单种子（pooled $t(2)=-3.189, p=0.0859 > 0.05$，未达 5% 统计显著，需后续多种子确认）。
 - **Deviation Analysis**: 三条预测全部命中：Phase B1 中的 `H2` 反常确由“早期 EMA 跨盆地窗口污染 + 退火起点与切换点重合砍半有效积分学习率 $\int \eta dt$”共同造成；而保底 50% 通用回放的混合退火在相同 token 预算下给出了最优双域 Pareto 折中。
 
 ---

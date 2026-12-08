@@ -85,9 +85,12 @@ def get_lr(
 
 
 def get_trunk_params(model: NanoLM) -> list[torch.nn.Parameter]:
-    """Return unique 2D weight matrices excluding embedding / tied lm_head."""
-    emb_ptr = model.tok_emb.weight.data_ptr()
-    seen: set[int] = {emb_ptr}
+    """Return unique 2D trunk weight matrices excluding tok_emb and lm_head."""
+    excluded_ptrs: set[int] = {
+        model.tok_emb.weight.data_ptr(),
+        model.lm_head.weight.data_ptr(),
+    }
+    seen: set[int] = set(excluded_ptrs)
     trunk: list[torch.nn.Parameter] = []
     for p in model.parameters():
         if not p.requires_grad or p.ndim < 2:
@@ -111,12 +114,28 @@ def compute_probes(
     prev_trunk_snapshot: list[torch.Tensor] | None,
     probe_idx: torch.Tensor,
 ) -> dict[str, float]:
-    """Compute internal training-dynamics probes without mutating training mode."""
+    """Compute internal training-dynamics probes without mutating training mode.
+
+    Notes:
+    - `adam_v_rms`: RMS of raw Adam `exp_avg_sq` (`sqrt(mean(v_t^2))`).
+    - `adam_v_sqrt_mean`: `sqrt(mean(v_t))` (preserved for historical schema compatibility).
+    - `adam_sqrt_v_mean`: true mean of `sqrt(v_t)` (`mean(sqrt(v_t))`).
+    - `adam_v_hat_rms`: RMS of bias-corrected `v_hat = v_t / (1 - beta2^step)`.
+    """
     trunk_params = get_trunk_params(model)
+    beta2_by_ptr: dict[int, float] = {}
+    for pg in optimizer.param_groups:
+        betas = pg.get("betas", (0.9, 0.999))
+        b2 = float(betas[1])
+        for p in pg["params"]:
+            beta2_by_ptr[p.data_ptr()] = b2
+
     w_sq_sum = 0.0
     diff_sq_sum = 0.0
     v_sq_sum = 0.0
+    v_hat_sq_sum = 0.0
     v_sum = 0.0
+    sqrt_v_sum = 0.0
     v_elems = 0
 
     for i, p in enumerate(trunk_params):
@@ -129,6 +148,13 @@ def compute_probes(
             v = state["exp_avg_sq"].detach().float()
             v_sq_sum += float(v.pow(2).sum().item())
             v_sum += float(v.sum().item())
+            sqrt_v_sum += float(v.clamp_min(0.0).sqrt().sum().item())
+            step_val = state.get("step", 0)
+            step_int = int(step_val.item()) if isinstance(step_val, torch.Tensor) else int(step_val)
+            b2 = beta2_by_ptr.get(p.data_ptr(), 0.95)
+            bc2 = (1.0 - (b2 ** step_int)) if step_int > 0 else 1.0
+            v_hat = v / max(bc2, 1e-12)
+            v_hat_sq_sum += float(v_hat.pow(2).sum().item())
             v_elems += v.numel()
 
     trunk_norm = math.sqrt(max(w_sq_sum, 0.0))
@@ -138,7 +164,9 @@ def compute_probes(
         else 0.0
     )
     adam_v_rms = math.sqrt(v_sq_sum / v_elems) if v_elems > 0 else 0.0
-    adam_v_sqrt_mean = math.sqrt(v_sum / v_elems) if v_elems > 0 else 0.0
+    adam_v_hat_rms = math.sqrt(v_hat_sq_sum / v_elems) if v_elems > 0 else 0.0
+    adam_v_sqrt_mean = math.sqrt(max(v_sum, 0.0) / v_elems) if v_elems > 0 else 0.0
+    adam_sqrt_v_mean = (sqrt_v_sum / v_elems) if v_elems > 0 else 0.0
 
     was_training = model.training
     model.eval()
@@ -150,61 +178,71 @@ def compute_probes(
         "trunk_weight_norm": round(trunk_norm, 6),
         "rel_update_norm": round(rel_update, 8),
         "adam_v_rms": adam_v_rms,
+        "adam_v_hat_rms": adam_v_hat_rms,
         "adam_v_sqrt_mean": adam_v_sqrt_mean,
+        "adam_sqrt_v_mean": adam_sqrt_v_mean,
         "attn_entropy": round(attn_entropy, 6),
     }
 
 
 class ExponentialMovingAverage:
-    """Shadow EMA weights over unique model parameters."""
+    """Shadow EMA weights keyed by canonical unique parameter name (safe across .to() moves)."""
 
     def __init__(self, model: nn.Module, decay: float = 0.99) -> None:
+        if not (0.0 <= decay <= 1.0):
+            raise ValueError(f"EMA decay must be in [0, 1], got {decay}")
         self.decay = decay
         self.active = False
-        self.shadows: dict[int, torch.Tensor] = {}
+        self.shadows: dict[str, torch.Tensor] = {}
         self.reset_from(model)
+
+    @staticmethod
+    def _unique_named_params(model: nn.Module) -> list[tuple[str, torch.nn.Parameter]]:
+        seen_ptrs: set[int] = set()
+        unique: list[tuple[str, torch.nn.Parameter]] = []
+        for name, p in model.named_parameters():
+            ptr = p.data_ptr()
+            if ptr not in seen_ptrs:
+                seen_ptrs.add(ptr)
+                unique.append((name, p))
+        return unique
 
     @torch.no_grad()
     def reset_from(self, model: nn.Module) -> None:
-        seen: set[int] = set()
         self.shadows.clear()
-        for p in model.parameters():
-            ptr = p.data_ptr()
-            if ptr not in seen:
-                seen.add(ptr)
-                self.shadows[ptr] = p.detach().float().clone()
+        for name, p in self._unique_named_params(model):
+            self.shadows[name] = p.detach().float().clone()
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         d = self.decay
-        seen: set[int] = set()
-        for p in model.parameters():
-            ptr = p.data_ptr()
-            if ptr not in seen:
-                seen.add(ptr)
-                self.shadows[ptr].mul_(d).add_(p.detach().float(), alpha=1.0 - d)
+        named = dict(model.named_parameters())
+        for name, shadow in self.shadows.items():
+            if name not in named:
+                raise KeyError(f"EMA parameter {name!r} missing from model.")
+            p = named[name]
+            if shadow.device != p.device:
+                shadow = shadow.to(device=p.device)
+                self.shadows[name] = shadow
+            shadow.mul_(d).add_(p.detach().float(), alpha=1.0 - d)
 
     @contextmanager
     def apply_shadow(self, model: nn.Module) -> Iterator[None]:
-        backups: dict[int, torch.Tensor] = {}
-        seen: set[int] = set()
+        named = dict(model.named_parameters())
+        backups: dict[str, torch.Tensor] = {}
         with torch.no_grad():
-            for p in model.parameters():
-                ptr = p.data_ptr()
-                if ptr not in seen:
-                    seen.add(ptr)
-                    backups[ptr] = p.detach().clone()
-                    p.copy_(self.shadows[ptr].to(dtype=p.dtype))
+            for name, shadow in self.shadows.items():
+                if name not in named:
+                    raise KeyError(f"EMA parameter {name!r} missing from model.")
+                p = named[name]
+                backups[name] = p.detach().clone()
+                p.copy_(shadow.to(device=p.device, dtype=p.dtype))
         try:
             yield
         finally:
-            seen.clear()
             with torch.no_grad():
-                for p in model.parameters():
-                    ptr = p.data_ptr()
-                    if ptr not in seen:
-                        seen.add(ptr)
-                        p.copy_(backups[ptr])
+                for name, backup in backups.items():
+                    named[name].copy_(backup)
 
 
 @torch.no_grad()
@@ -218,10 +256,17 @@ def evaluate_shard(
     use_bf16: bool = True,
 ) -> dict[str, float]:
     """Compute exact token-averaged cross-entropy loss (nats), perplexity, and optional BPB."""
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    if max_blocks is not None and max_blocks <= 0:
+        raise ValueError(f"max_blocks must be positive when specified, got {max_blocks}")
+    n_eval = len(dataset) if max_blocks is None else min(len(dataset), max_blocks)
+    if n_eval <= 0:
+        raise ValueError("Cannot evaluate shard with 0 blocks.")
+
     was_training = model.training
     model.eval()
 
-    n_eval = len(dataset) if max_blocks is None else min(len(dataset), max_blocks)
     total_nll = 0.0
     total_tokens = 0
 

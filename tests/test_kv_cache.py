@@ -129,3 +129,70 @@ def test_cuda_graph_static_decode_matches_eager() -> None:
         atol=5e-3,
         rtol=5e-3,
     )
+
+
+def test_fused_projections_match_unfused_exact() -> None:
+    torch.manual_seed(11)
+    cfg = ModelConfig(vocab_size=256, d_model=64, n_layer=3, n_head=4, d_ff=128, max_seq_len=64)
+    unfused = NanoLM(cfg).eval()
+    fused = unfused.to_fused_copy().eval()
+
+    assert unfused.count_parameters() == fused.count_parameters()
+    idx = torch.randint(0, cfg.vocab_size, (2, 20), dtype=torch.int64)
+    with torch.no_grad():
+        logits_u, _ = unfused(idx)
+        logits_f, _ = fused(idx)
+    torch.testing.assert_close(logits_f, logits_u, atol=1e-5, rtol=1e-5)
+
+    # Also verify KV-cache single-token decode equivalence
+    cu = KVCache(2, cfg.n_layer, cfg.n_head, cfg.max_seq_len, cfg.head_dim, torch.float32, idx.device)
+    cf = KVCache(2, cfg.n_layer, cfg.n_head, cfg.max_seq_len, cfg.head_dim, torch.float32, idx.device)
+    with torch.no_grad():
+        lu0, _ = unfused(idx[:, :12], kv_cache=cu, start_pos=0)
+        lf0, _ = fused(idx[:, :12], kv_cache=cf, start_pos=0)
+        torch.testing.assert_close(lf0, lu0, atol=1e-5, rtol=1e-5)
+        tok = idx[:, 12:13]
+        lu1, _ = unfused(tok, kv_cache=cu, start_pos=12)
+        lf1, _ = fused(tok, kv_cache=cf, start_pos=12)
+        torch.testing.assert_close(lf1, lu1, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for fused CUDAGraph test")
+def test_cuda_graph_static_decode_fused_matches_eager() -> None:
+    torch.manual_seed(23)
+    device = torch.device("cuda", 0)
+    dtype = torch.bfloat16
+    cfg = ModelConfig(
+        vocab_size=256, d_model=128, n_layer=2, n_head=4, d_ff=256, max_seq_len=64, use_fused_projections=True
+    )
+    model = NanoLM(cfg).to(device=device, dtype=dtype).eval()
+    prompt = torch.randint(0, cfg.vocab_size, (2, 16), device=device, dtype=torch.int64)
+
+    eager_cache = KVCache(2, cfg.n_layer, cfg.n_head, cfg.max_seq_len, cfg.head_dim, dtype, device)
+    graph_cache = KVCache(2, cfg.n_layer, cfg.n_head, cfg.max_seq_len, cfg.head_dim, dtype, device)
+    static_tok = torch.zeros((2, 1), device=device, dtype=torch.int64)
+    static_pos = torch.tensor([16], device=device, dtype=torch.int64)
+
+    with torch.no_grad():
+        lg_e, _ = model(prompt, kv_cache=eager_cache, start_pos=0)
+        tok0 = lg_e[:, -1, :].argmax(dim=-1, keepdim=True)
+        e_out, _ = model(tok0, kv_cache=eager_cache, start_pos=16)
+
+        model(prompt, kv_cache=graph_cache, start_pos=0)
+        static_tok.copy_(tok0)
+        s_w = torch.cuda.Stream()
+        s_w.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_w):
+            for _ in range(3):
+                model(static_tok, kv_cache=graph_cache, cache_pos_tensor=static_pos)
+        torch.cuda.current_stream().wait_stream(s_w)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            g_out, _ = model(static_tok, kv_cache=graph_cache, cache_pos_tensor=static_pos)
+        graph_cache.reset()
+        model(prompt, kv_cache=graph_cache, start_pos=0)
+        static_tok.copy_(tok0)
+        static_pos.fill_(16)
+        g.replay()
+
+    torch.testing.assert_close(g_out, e_out, atol=5e-3, rtol=5e-3)

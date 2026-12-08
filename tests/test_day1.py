@@ -1,12 +1,13 @@
 """Day 1 automated verification suite for NanoLM-Lab.
 
-Tests:
-1. `test_multiset_schedule_exact_token_invariance` (must PASS immediately on smoke shards)
+Tests (100% self-contained without requiring prebuilt disk shards):
+1. `test_multiset_schedule_exact_token_invariance`
 2. `test_rmsnorm_forward`
 3. `test_rope_relative_invariance`
 4. `test_causal_attention_zero_future_leak`
 5. `test_nanolm_step0_loss_and_param_count`
 6. `test_manual_backward_vs_autograd`
+7. `test_manual_backward_edge_cases`
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import math
 from collections import Counter
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -35,79 +37,80 @@ from nanolm.model import (
     precompute_rope_freqs,
 )
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SMOKE_DIR = PROJECT_ROOT / "data" / "smoke"
+
+def _write_synthetic_shard(path: Path, n_tokens: int, low: int, high: int, seed: int) -> Path:
+    rng = np.random.default_rng(seed)
+    arr = rng.integers(low, high, size=n_tokens, dtype=np.uint16)
+    arr.tofile(path)
+    return path
 
 
-def test_multiset_schedule_exact_token_invariance() -> None:
-    """Verify uniform, target_last, and target_first see the exact same token multiset."""
-    gen_bin = SMOKE_DIR / "general_train.bin"
-    tgt_bin = SMOKE_DIR / "target_train.bin"
-    assert gen_bin.exists() and tgt_bin.exists(), (
-        "Smoke shards missing; run `data/prepare_data.py --mode smoke` first."
-    )
-
+def test_multiset_schedule_exact_token_invariance(tmp_path: Path) -> None:
+    """Verify uniform, target_last, target_first, and target_blend see the exact same token multiset."""
     seq_len = 64
-    gen_ds = MemmapShardDataset(gen_bin, seq_len=seq_len)
-    tgt_ds = MemmapShardDataset(tgt_bin, seq_len=seq_len)
+    gen_bin = _write_synthetic_shard(tmp_path / "general_train.bin", seq_len * 200 + 1, 10, 4000, seed=101)
+    tgt_bin = _write_synthetic_shard(tmp_path / "target_train.bin", seq_len * 60 + 1, 4000, 8000, seed=202)
 
-    n_gen = min(len(gen_ds), 160)
-    n_tgt = min(len(tgt_ds), 40)
+    with MemmapShardDataset(gen_bin, seq_len=seq_len) as gen_ds, MemmapShardDataset(
+        tgt_bin, seq_len=seq_len
+    ) as tgt_ds:
+        n_gen = min(len(gen_ds), 160)
+        n_tgt = min(len(tgt_ds), 40)
 
-    schedules = {
-        mode: ExactMultisetSchedule(
-            n_general_avail=len(gen_ds),
-            n_target_avail=len(tgt_ds),
-            n_general_blocks=n_gen,
-            n_target_blocks=n_tgt,
-            mode=mode,  # type: ignore[arg-type]
-            data_seed=42,
-            order_seed=137,
-        )
-        for mode in ("uniform", "target_last", "target_first", "target_blend")
-    }
+        schedules = {
+            mode: ExactMultisetSchedule(
+                n_general_avail=len(gen_ds),
+                n_target_avail=len(tgt_ds),
+                n_general_blocks=n_gen,
+                n_target_blocks=n_tgt,
+                mode=mode,  # type: ignore[arg-type]
+                data_seed=42,
+                order_seed=137,
+            )
+            for mode in ("uniform", "target_last", "target_first", "target_blend")
+        }
 
-    # 1. Exact block-ID multiset invariance across all 4 orderings
-    ref_blocks = Counter(schedules["uniform"].all_ordered_blocks())
-    for mode, sched in schedules.items():
-        assert Counter(sched.all_ordered_blocks()) == ref_blocks, (
-            f"Block multiset mismatch in mode={mode}"
-        )
+        # 1. Exact block-ID multiset invariance across all 4 orderings
+        ref_blocks = Counter(schedules["uniform"].all_ordered_blocks())
+        for mode, sched in schedules.items():
+            assert Counter(sched.all_ordered_blocks()) == ref_blocks, (
+                f"Block multiset mismatch in mode={mode}"
+            )
 
-    # 2. Exact target-token multiset invariance across batches
-    token_counters: dict[str, Counter[int]] = {}
-    for mode, sched in schedules.items():
-        cnt: Counter[int] = Counter()
-        for _x, y, _dom in sched.iter_batches(gen_ds, tgt_ds, batch_size=8, drop_last=False):
-            cnt.update(y.reshape(-1).tolist())
-        token_counters[mode] = cnt
-    assert token_counters["uniform"] == token_counters["target_last"]
-    assert token_counters["uniform"] == token_counters["target_first"]
-    assert token_counters["uniform"] == token_counters["target_blend"]
+        # 2. Exact target-token multiset invariance across batches
+        token_counters: dict[str, Counter[int]] = {}
+        for mode, sched in schedules.items():
+            cnt: Counter[int] = Counter()
+            for _x, y, _dom in sched.iter_batches(gen_ds, tgt_ds, batch_size=8, drop_last=False):
+                cnt.update(y.reshape(-1).tolist())
+            token_counters[mode] = cnt
+        assert token_counters["uniform"] == token_counters["target_last"]
+        assert token_counters["uniform"] == token_counters["target_first"]
+        assert token_counters["uniform"] == token_counters["target_blend"]
 
-    # 3. Structural ordering checks
-    last_blocks = schedules["target_last"].all_ordered_blocks()
-    t_sw_last = schedules["target_last"].t_switch_block
-    assert t_sw_last == n_gen
-    assert all(d == "general" for d, _ in last_blocks[:t_sw_last])
-    assert all(d == "target" for d, _ in last_blocks[t_sw_last:])
+        # 3. Structural ordering checks
+        last_blocks = schedules["target_last"].all_ordered_blocks()
+        t_sw_last = schedules["target_last"].t_switch_block
+        assert t_sw_last == n_gen
+        assert all(d == "general" for d, _ in last_blocks[:t_sw_last])
+        assert all(d == "target" for d, _ in last_blocks[t_sw_last:])
 
-    first_blocks = schedules["target_first"].all_ordered_blocks()
-    t_sw_first = schedules["target_first"].t_switch_block
-    assert t_sw_first == n_tgt
-    assert all(d == "target" for d, _ in first_blocks[:t_sw_first])
-    assert all(d == "general" for d, _ in first_blocks[t_sw_first:])
+        first_blocks = schedules["target_first"].all_ordered_blocks()
+        t_sw_first = schedules["target_first"].t_switch_block
+        assert t_sw_first == n_tgt
+        assert all(d == "target" for d, _ in first_blocks[:t_sw_first])
+        assert all(d == "general" for d, _ in first_blocks[t_sw_first:])
 
-    blend_blocks = schedules["target_blend"].all_ordered_blocks()
-    t_sw_blend = schedules["target_blend"].t_switch_block
-    assert t_sw_blend == n_gen
-    stage2_targets = sum(1 for d, _ in blend_blocks[t_sw_blend:] if d == "target")
-    assert stage2_targets == n_tgt // 2
+        blend_blocks = schedules["target_blend"].all_ordered_blocks()
+        t_sw_blend = schedules["target_blend"].t_switch_block
+        assert t_sw_blend == n_gen
+        stage2_targets = sum(1 for d, _ in blend_blocks[t_sw_blend:] if d == "target")
+        assert stage2_targets == n_tgt // 2
 
-    uni_blocks = schedules["uniform"].all_ordered_blocks()
-    mid = len(uni_blocks) // 2
-    assert any(d == "target" for d, _ in uni_blocks[:mid])
-    assert any(d == "target" for d, _ in uni_blocks[mid:])
+        uni_blocks = schedules["uniform"].all_ordered_blocks()
+        mid = len(uni_blocks) // 2
+        assert any(d == "target" for d, _ in uni_blocks[:mid])
+        assert any(d == "target" for d, _ in uni_blocks[mid:])
 
 
 def test_rmsnorm_forward() -> None:
@@ -269,3 +272,26 @@ def test_manual_backward_vs_autograd() -> None:
     torch.testing.assert_close(dq_man, q_ag.grad, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(dk_man, k_ag.grad, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(dv_man, v_ag.grad, atol=1e-6, rtol=1e-6)
+
+
+def test_manual_backward_edge_cases() -> None:
+    """Verify 1D RMSNorm preserves vector d_weight shape and CE validates dimensions."""
+    torch.manual_seed(99)
+    x_1d = torch.randn(16, dtype=torch.float64)
+    w_1d = torch.randn(16, dtype=torch.float64)
+    dout_1d = torch.randn(16, dtype=torch.float64)
+    out_m, dx_m, dw_m = rmsnorm_fwd_bwd(x_1d.clone(), w_1d.clone(), dout_1d.clone(), eps=1e-6)
+    assert dw_m.shape == (16,)
+
+    x_ag = x_1d.clone().detach().requires_grad_(True)
+    w_ag = w_1d.clone().detach().requires_grad_(True)
+    out_ag = (x_ag / torch.sqrt(x_ag.pow(2).mean(dim=-1, keepdim=True) + 1e-6)) * w_ag
+    out_ag.backward(dout_1d)
+    torch.testing.assert_close(out_m, out_ag, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(dx_m, x_ag.grad, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(dw_m, w_ag.grad, atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="2D"):
+        cross_entropy_fwd_bwd(torch.randn(2, 3, 10), torch.zeros(2, 3, dtype=torch.int64))
+    with pytest.raises(ValueError, match="positive"):
+        cross_entropy_fwd_bwd(torch.empty(0, 10), torch.empty(0, dtype=torch.int64))

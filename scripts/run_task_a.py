@@ -1,7 +1,7 @@
 """Task A 4-rung verification + TinyStories baseline training script.
 
 Rung 1: Step-0 loss sanity (~ln(8192) = 9.0109) + CUDA peak VRAM audit
-Rung 2: Single-batch overfit (< 0.02 loss in 150 steps)
+Rung 2: Single-batch overfit (< 0.02 loss in 250 steps)
 Rung 3: Controlled fault-injection drills written strictly to docs/fault_drills.md
 Rung 4: 1,200-step TinyStories training (19.66M tokens), val eval, text samples, empirical MFU
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -34,19 +35,24 @@ def set_seed(seed: int) -> None:
 
 
 def calc_analytical_flops_per_token(cfg: ModelConfig) -> dict[str, float]:
-    """Return exact forward & training FLOPs/token for NanoLM."""
+    """Return exact forward & training FLOPs/token for any NanoLM ModelConfig."""
     d = cfg.d_model
     l = cfg.n_layer
     m = cfg.d_ff
     v = cfg.vocab_size
     t = cfg.max_seq_len
-    n_total = 17_308_032  # verified against model.count_parameters()
+    n_emb = v * d
+    n_lm_head = 0 if cfg.tie_weights else (v * d)
+    n_blocks = l * (4 * d * d + 3 * d * m + 2 * d)
+    n_norm_f = d
+    n_total = n_emb + n_lm_head + n_blocks + n_norm_f
     fwd_linear = 2.0 * (l * (4 * d * d + 3 * d * m) + d * v)
     fwd_attn_causal = 2.0 * l * d * t  # causal mean key length = T/2 -> 2 * L * 2 * D * (T/2)
     fwd_total = fwd_linear + fwd_attn_causal
     train_total = 3.0 * fwd_total
     six_n = 6.0 * n_total
     return {
+        "n_params_total": float(n_total),
         "fwd_linear_flops_per_tok": fwd_linear,
         "fwd_attn_causal_flops_per_tok": fwd_attn_causal,
         "fwd_total_flops_per_tok": fwd_total,
@@ -191,7 +197,7 @@ def rung3_fault_drills(
     with_scale = measure_attn_grads(use_scale=True)
     no_scale = measure_attn_grads(use_scale=False)
 
-    # Drill B: Removing AdamW bias correction on 50-step micro run
+    # Drill B: Removing Adam bias correction (no weight decay) on 50-step micro run
     xs, ys = [], []
     for i in range(8):
         x, y = train_ds.get_block(i)
@@ -232,6 +238,25 @@ def rung3_fault_drills(
     bc_on = run_adam_bias_drill(True)
     bc_off = run_adam_bias_drill(False)
 
+    wq_ratio = no_scale["wq_grad"] / max(with_scale["wq_grad"], 1e-12)
+    wv_ratio = no_scale["wv_grad"] / max(with_scale["wv_grad"], 1e-12)
+    if wq_ratio >= 1.0:
+        drill_a_note = (
+            f"- **机制实测解读**：\n"
+            f"  1. 去掉缩放后，Softmax 平均熵从 `{with_scale['entropy']:.4f}` 急剧坍缩到 `{no_scale['entropy']:.4f} nats`（高度尖锐），"
+            f"但在此处 `w_q, w_k` 初始化为 `std=0.02` 时，输入虽放大 2 倍，$QK^T$ 仍未饱和到极致 one-hot（平均熵尚有 `{no_scale['entropy']:.2f}`），"
+            f"同时反向公式 $\\nabla_Q = (\\nabla_S K) \\cdot \\text{{scale}}$ 中去掉 `1/8` 让链式乘子直接放大 8 倍，"
+            f"两相叠加使得 $\\|\\nabla W_q\\|, \\|\\nabla W_k\\|$ 先跳涨到 `~{wq_ratio:.1f}x`（而 $\\nabla W_v$ 仅变化 `~{wv_ratio:.2f}x`）。\n"
+            f"  2. 只有当 $Q, K$ 每维接近标准差 `1.0`（即 Vaswani 等人的单位方差假设，点积标准差达 $\\sqrt{{64}}=8$）时，"
+            f"Softmax 才会完全饱和到 $p \\approx e_{{j^*}}$、雅可比矩阵 $\\text{{diag}}(p)-pp^T \\to 0$ 彻底压垮 `8x` 乘子从而导致 $W_q, W_k$ 梯度消失。"
+            f"这一实测意外提醒我们：小模型用 `0.02` 初始化时，第 0 步去掉缩放往往先表现为**梯度爆炸/过尖锐震荡**，而不是立刻梯度归零。"
+        )
+    else:
+        drill_a_note = (
+            f"- **机制实测解读**：去掉缩放后，$QK^T$ 方差放大 64 倍，注意力分布熵坍缩至 `{no_scale['entropy']:.4f} nats`，"
+            f"Softmax 雅可比矩阵趋近于零，导致 $\\|\\nabla W_q\\|$ 衰减至 `{wq_ratio:.3f}x`。"
+        )
+
     drill_md = f"""# 故障注入对照演练 (`docs/fault_drills.md`)
 
 > **声明**：本文件记录的是为验证机制理解而**主动注入故障**得到的受控实验现象，与真实开发过程中遇到的意外 Bug（见 `docs/debug_forensics.md`）严格隔离。
@@ -248,13 +273,13 @@ def rung3_fault_drills(
 | 正常 `1/sqrt(64)` | `{with_scale['entropy']:.4f}` | `{with_scale['wq_grad']:.5f}` | `{with_scale['wk_grad']:.5f}` | `{with_scale['wv_grad']:.5f}` |
 | 去掉缩放 (`scale=1.0`) | `{no_scale['entropy']:.4f}` | `{no_scale['wq_grad']:.5f}` | `{no_scale['wk_grad']:.5f}` | `{no_scale['wv_grad']:.5f}` |
 
-- **机制验证**：去掉缩放后，$QK^T$ 方差放大 64 倍，注意力分布熵显著坍缩（趋近 one-hot），Softmax 雅可比矩阵 $\\text{{diag}}(p) - pp^T \\to 0$，导致 $W_q, W_k$ 梯度大幅萎缩；而 $W_v$ 因 $O = PV$ 绕过 Softmax 雅可比，依然维持接近正常的梯度量级。
+{drill_a_note}
 
 ---
 
-## Drill B：去掉 AdamW 偏差修正 (`1 - beta^t`) 的前 50 步训练轨迹
+## Drill B：去掉 Adam 偏差修正 (`1 - beta^t`) 的前 50 步训练轨迹
 
-- **实验设定**：`beta1=0.9, beta2=0.999, lr=1e-3`，在相同小批次上对比开启与关闭偏差修正前 50 步的 loss 下降轨迹。
+- **实验设定**：纯 Adam（无权重衰减），`beta1=0.9, beta2=0.999, lr=1e-3`，在相同小批次上对比开启与关闭偏差修正前 50 步的 loss 下降轨迹。
 - **实测对比**：
   - 开启 Bias Correction（步骤 `[1, 10, 25, 50]`）：`{bc_on}`
   - 关闭 Bias Correction（步骤 `[1, 10, 25, 50]`）：`{bc_off}`
@@ -276,10 +301,16 @@ def generate_sample(
     was_training = model.training
     model.eval()
     ids = tokenizer.encode(prompt).ids
+    eos_id = tokenizer.token_to_id("<|eos|>")
     idx = torch.tensor([ids], dtype=torch.int64, device=device)
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if device.type == "cuda"
+        else nullcontext()
+    )
     for _ in range(max_new_tokens):
         idx_cond = idx[:, -model.cfg.max_seq_len :]
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with amp_ctx:
             logits, _ = model(idx_cond)
         next_logits = logits[:, -1, :].float()
         if temperature <= 0.0:
@@ -288,7 +319,7 @@ def generate_sample(
             probs = F.softmax(next_logits / temperature, dim=-1)
             next_id = torch.multinomial(probs, num_samples=1)
         idx = torch.cat([idx, next_id], dim=1)
-        if int(next_id.item()) == 1:  # <|eos|>
+        if eos_id is not None and int(next_id.item()) == eos_id:
             break
     if was_training:
         model.train()
@@ -320,18 +351,22 @@ def rung4_train_tinystories(
     tgt_val_split = meta["splits"]["target_val"]
     tgt_bpt = tgt_val_split["utf8_bytes"] / tgt_val_split["tokens"]
 
-    # Deterministic block order over train_ds
-    g = torch.Generator().manual_seed(42)
-    perm = torch.randperm(len(train_ds), generator=g).tolist()
+    # Deterministic multi-epoch block order with independent reshuffle per epoch
     needed = total_steps * blocks_per_step
-    block_stream = (perm * ((needed // len(perm)) + 1))[:needed]
+    block_stream: list[int] = []
+    epoch_idx = 0
+    while len(block_stream) < needed:
+        g = torch.Generator().manual_seed(42 + epoch_idx)
+        block_stream.extend(torch.randperm(len(train_ds), generator=g).tolist())
+        epoch_idx += 1
+    block_stream = block_stream[:needed]
 
     prompt = "Once upon a time, there was a little "
     val_history: list[dict[str, float]] = []
     samples: dict[str, str] = {}
 
     v0 = evaluate_shard(model, val_ds, batch_size=32, device=device, max_blocks=2048, bytes_per_token=tgt_bpt)
-    val_history.append({"step": 0, "loss": round(v0["loss"], 5), "bpb": round(v0["bpb"], 5), "ppl": round(v0["ppl"], 2)})
+    val_history.append({"step": 0, "val_loss": round(v0["loss"], 5), "bpb": round(v0["bpb"], 5), "ppl": round(v0["ppl"], 2)})
     samples["step_0"] = generate_sample(model, tokenizer, prompt, 80, device, temperature=0.8)
     print(f"[step    0] val_loss={v0['loss']:.4f} | bpb={v0['bpb']:.4f} | ppl={v0['ppl']:.2f}")
 
@@ -341,6 +376,8 @@ def rung4_train_tinystories(
 
     cursor = 0
     total_tokens = 0
+    eval_wall_s = 0.0
+    gen_wall_s = 0.0
     torch.cuda.synchronize()
     t_start = time.perf_counter()
 
@@ -375,11 +412,14 @@ def rung4_train_tinystories(
         cur_step = step + 1
         if cur_step % 100 == 0:
             torch.cuda.synchronize()
-            elapsed = time.perf_counter() - t_start
-            tok_per_s = total_tokens / elapsed
+            pure_train_elapsed = max((time.perf_counter() - t_start) - eval_wall_s - gen_wall_s, 1e-6)
+            tok_per_s = total_tokens / pure_train_elapsed
             achieved_tflops = (tok_per_s * train_flops_per_tok) / 1e12
             mfu_sustained = achieved_tflops / sustained_peak_tflops
+            t_ev = time.perf_counter()
             vr = evaluate_shard(model, val_ds, batch_size=32, device=device, max_blocks=2048, bytes_per_token=tgt_bpt)
+            torch.cuda.synchronize()
+            eval_wall_s += time.perf_counter() - t_ev
             val_history.append({
                 "step": cur_step,
                 "train_loss": round(step_loss, 5),
@@ -396,12 +436,17 @@ def rung4_train_tinystories(
             )
 
         if cur_step in (300, 600, 1200):
+            torch.cuda.synchronize()
+            t_gen = time.perf_counter()
             samples[f"step_{cur_step}"] = generate_sample(model, tokenizer, prompt, 80, device, temperature=0.8)
+            torch.cuda.synchronize()
+            gen_wall_s += time.perf_counter() - t_gen
 
     torch.cuda.synchronize()
     total_elapsed = time.perf_counter() - t_start
+    train_wall_s = max(total_elapsed - eval_wall_s - gen_wall_s, 1e-6)
     final_full_val = evaluate_shard(model, val_ds, batch_size=32, device=device, max_blocks=None, bytes_per_token=tgt_bpt)
-    tok_per_s = total_tokens / total_elapsed
+    tok_per_s = total_tokens / train_wall_s
     achieved_tflops = (tok_per_s * train_flops_per_tok) / 1e12
     mfu_sustained = achieved_tflops / sustained_peak_tflops
 
@@ -411,7 +456,11 @@ def rung4_train_tinystories(
     res = {
         "total_steps": total_steps,
         "total_tokens": total_tokens,
-        "wall_seconds": round(total_elapsed, 2),
+        "wall_seconds": round(train_wall_s, 2),
+        "train_wall_seconds": round(train_wall_s, 2),
+        "eval_wall_seconds": round(eval_wall_s, 2),
+        "gen_wall_seconds": round(gen_wall_s, 2),
+        "total_wall_seconds": round(total_elapsed, 2),
         "tokens_per_sec": round(tok_per_s, 1),
         "flops_breakdown": flops_info,
         "achieved_tflops": round(achieved_tflops, 3),
@@ -421,7 +470,10 @@ def rung4_train_tinystories(
         "val_history": val_history,
         "samples": samples,
     }
-    print(f"Task A finished in {total_elapsed:.1f}s ({tok_per_s:,.0f} tok/s, MFU={mfu_sustained*100:.2f}%)")
+    print(
+        f"Task A finished in {train_wall_s:.1f}s train / {total_elapsed:.1f}s total "
+        f"({tok_per_s:,.0f} tok/s, MFU={mfu_sustained*100:.2f}%)"
+    )
     print(f"Final full target_val: loss={final_full_val['loss']:.4f}, bpb={final_full_val['bpb']:.4f}, ppl={final_full_val['ppl']:.2f}")
     return res
 

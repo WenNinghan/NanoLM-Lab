@@ -51,9 +51,11 @@ def _rotate_tensor(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> tor
     # x: [B, H, T, d_h], cos/sin: [1, 1, T, d_h // 2]
     half = x.shape[-1] // 2
     x_f = x.float()
+    cos_f = cos.float()
+    sin_f = sin.float()
     x1 = x_f[..., :half]
     x2 = x_f[..., half:]
-    rotated = torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    rotated = torch.cat((x1 * cos_f - x2 * sin_f, x1 * sin_f + x2 * cos_f), dim=-1)
     return rotated.to(x.dtype)
 
 
@@ -106,6 +108,10 @@ class KVCache:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Eager dynamic-slice update: k, v have shape [B, H, T_q, d_h]."""
         bsz, _h, t_q, _dh = k.shape
+        if start_pos < 0:
+            raise ValueError(f"start_pos must be non-negative, got {start_pos}")
+        if bsz > self.max_batch:
+            raise ValueError(f"Batch size exceeds KV cache capacity: {bsz} > {self.max_batch}")
         end_pos = start_pos + t_q
         if end_pos > self.max_seq_len:
             raise ValueError(f"KV cache overflow: end_pos={end_pos} > max_seq_len={self.max_seq_len}")
@@ -125,6 +131,8 @@ class KVCache:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Static-shape single-token update safe for CUDA Graph capture & replay."""
         bsz = k.shape[0]
+        if bsz > self.max_batch:
+            raise ValueError(f"Batch size exceeds KV cache capacity: {bsz} > {self.max_batch}")
         self.k_caches[layer_idx][:bsz].index_copy_(2, cache_pos_tensor, k)
         self.v_caches[layer_idx][:bsz].index_copy_(2, cache_pos_tensor, v)
         return self.k_caches[layer_idx][:bsz], self.v_caches[layer_idx][:bsz]
@@ -138,9 +146,13 @@ class CausalSelfAttention(nn.Module):
         self.cfg = cfg
         self.n_head = cfg.n_head
         self.head_dim = cfg.head_dim
-        self.w_q = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
-        self.w_k = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
-        self.w_v = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.use_fused_projections = cfg.use_fused_projections
+        if self.use_fused_projections:
+            self.w_qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
+        else:
+            self.w_q = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+            self.w_k = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+            self.w_v = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.w_o = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.register_buffer(
             "pos_arange",
@@ -162,13 +174,24 @@ class CausalSelfAttention(nn.Module):
         bsz, seq_len, d_model = x.shape
 
         # [B, T, D] -> [B, T, H, d_h] -> [B, H, T, d_h]
-        q = self.w_q(x).view(bsz, seq_len, self.n_head, self.head_dim).transpose(1, 2)
-        k = self.w_k(x).view(bsz, seq_len, self.n_head, self.head_dim).transpose(1, 2)
-        v = self.w_v(x).view(bsz, seq_len, self.n_head, self.head_dim).transpose(1, 2)
+        if self.use_fused_projections:
+            qkv = self.w_qkv(x).view(bsz, seq_len, 3, self.n_head, self.head_dim)
+            q, k, v = qkv.unbind(dim=2)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+        else:
+            q = self.w_q(x).view(bsz, seq_len, self.n_head, self.head_dim).transpose(1, 2)
+            k = self.w_k(x).view(bsz, seq_len, self.n_head, self.head_dim).transpose(1, 2)
+            v = self.w_v(x).view(bsz, seq_len, self.n_head, self.head_dim).transpose(1, 2)
 
         q, k = apply_rope(q, k, cos, sin)
 
         if return_entropy:
+            if kv_cache is not None or cache_pos_tensor is not None or start_pos != 0:
+                raise ValueError(
+                    "return_entropy=True is only supported for full-sequence forward without KV cache."
+                )
             # Explicit attention map in fp32 to compute Shannon entropy probe
             scale = 1.0 / math.sqrt(self.head_dim)
             scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * scale
@@ -185,14 +208,14 @@ class CausalSelfAttention(nn.Module):
         if kv_cache is None:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         elif cache_pos_tensor is not None:
+            if seq_len != 1:
+                raise ValueError(
+                    f"Static CUDA Graph decode requires seq_len=1, got seq_len={seq_len}"
+                )
             # Static CUDA Graph single-token decode path: fixed shapes across all steps
             k_full, v_full = kv_cache.update_graph_static(layer_idx, k, v, cache_pos_tensor)
-            scale = 1.0 / math.sqrt(self.head_dim)
-            scores = torch.matmul(q, k_full.transpose(-2, -1)) * scale  # [B, H, 1, max_seq_len]
-            valid = self.pos_arange <= cache_pos_tensor  # [max_seq_len]
-            scores = scores.masked_fill(~valid, float("-inf"))
-            probs = F.softmax(scores.float(), dim=-1).to(q.dtype)
-            y = torch.matmul(probs, v_full)  # [B, H, 1, d_h]
+            valid_mask = (self.pos_arange <= cache_pos_tensor).view(1, 1, 1, -1)
+            y = F.scaled_dot_product_attention(q, k_full, v_full, attn_mask=valid_mask)
         else:
             # Eager KV cache path
             k_ctx, v_ctx = kv_cache.update(layer_idx, k, v, start_pos)
@@ -217,11 +240,18 @@ class SwiGLU(nn.Module):
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
-        self.w_gate = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
-        self.w_up = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
+        self.use_fused_projections = cfg.use_fused_projections
+        if self.use_fused_projections:
+            self.w_gate_up = nn.Linear(cfg.d_model, 2 * cfg.d_ff, bias=False)
+        else:
+            self.w_gate = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
+            self.w_up = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
         self.w_down = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_fused_projections:
+            gate, up = self.w_gate_up(x).chunk(2, dim=-1)
+            return self.w_down(F.silu(gate) * up)
         return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
 
 
@@ -285,18 +315,83 @@ class NanoLM(nn.Module):
         if cfg.tie_weights:
             self.lm_head.weight = self.tok_emb.weight
 
+    def _apply(self, fn, recurse: bool = True):
+        """Preserve exact fp32 RoPE cos/sin buffers across dtype casts (e.g., .to(bf16))."""
+        orig_cos = self.rope_cos
+        orig_sin = self.rope_sin
+        super()._apply(fn, recurse=recurse)
+        target_device = self.rope_cos.device
+        if self.rope_cos.dtype != torch.float32:
+            if orig_cos.is_meta and not self.rope_cos.is_meta:
+                cos_new, sin_new = precompute_rope_freqs(
+                    self.cfg.head_dim, self.cfg.max_seq_len, self.cfg.rope_theta, device=target_device
+                )
+                self.rope_cos = cos_new
+                self.rope_sin = sin_new
+            else:
+                self.rope_cos = orig_cos.to(device=target_device, dtype=torch.float32)
+                self.rope_sin = orig_sin.to(device=target_device, dtype=torch.float32)
+        elif self.rope_sin.dtype != torch.float32:
+            self.rope_sin = orig_sin.to(device=target_device, dtype=torch.float32)
+        return self
+
     def _init_weights(self) -> None:
         res_std = 0.02 / math.sqrt(2.0 * self.cfg.n_layer)
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
+        if not self.cfg.tie_weights:
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
         for block in self.blocks:
-            nn.init.normal_(block.attn.w_q.weight, mean=0.0, std=0.02)
-            nn.init.normal_(block.attn.w_k.weight, mean=0.0, std=0.02)
-            nn.init.normal_(block.attn.w_v.weight, mean=0.0, std=0.02)
+            if self.cfg.use_fused_projections:
+                nn.init.normal_(block.attn.w_qkv.weight, mean=0.0, std=0.02)
+                nn.init.normal_(block.mlp.w_gate_up.weight, mean=0.0, std=0.02)
+            else:
+                nn.init.normal_(block.attn.w_q.weight, mean=0.0, std=0.02)
+                nn.init.normal_(block.attn.w_k.weight, mean=0.0, std=0.02)
+                nn.init.normal_(block.attn.w_v.weight, mean=0.0, std=0.02)
+                nn.init.normal_(block.mlp.w_gate.weight, mean=0.0, std=0.02)
+                nn.init.normal_(block.mlp.w_up.weight, mean=0.0, std=0.02)
             nn.init.normal_(block.attn.w_o.weight, mean=0.0, std=res_std)
-            nn.init.normal_(block.mlp.w_gate.weight, mean=0.0, std=0.02)
-            nn.init.normal_(block.mlp.w_up.weight, mean=0.0, std=0.02)
             nn.init.normal_(block.mlp.w_down.weight, mean=0.0, std=res_std)
+
+    @torch.no_grad()
+    def to_fused_copy(self) -> "NanoLM":
+        """Create an inference-equivalent copy with fused QKV and Gate+Up projections."""
+        if self.cfg.use_fused_projections:
+            return self
+        fused_cfg = ModelConfig(
+            vocab_size=self.cfg.vocab_size,
+            d_model=self.cfg.d_model,
+            n_layer=self.cfg.n_layer,
+            n_head=self.cfg.n_head,
+            d_ff=self.cfg.d_ff,
+            max_seq_len=self.cfg.max_seq_len,
+            norm_eps=self.cfg.norm_eps,
+            rope_theta=self.cfg.rope_theta,
+            tie_weights=self.cfg.tie_weights,
+            use_fused_projections=True,
+        )
+        device = self.tok_emb.weight.device
+        dtype = self.tok_emb.weight.dtype
+        fused = NanoLM(fused_cfg).to(device=device, dtype=dtype)
+        fused.tok_emb.weight.copy_(self.tok_emb.weight)
+        fused.norm_f.weight.copy_(self.norm_f.weight)
+        if not self.cfg.tie_weights:
+            fused.lm_head.weight.copy_(self.lm_head.weight)
+        for src_blk, dst_blk in zip(self.blocks, fused.blocks):
+            dst_blk.norm_attn.weight.copy_(src_blk.norm_attn.weight)
+            dst_blk.norm_mlp.weight.copy_(src_blk.norm_mlp.weight)
+            dst_blk.attn.w_qkv.weight.copy_(
+                torch.cat(
+                    [src_blk.attn.w_q.weight, src_blk.attn.w_k.weight, src_blk.attn.w_v.weight],
+                    dim=0,
+                )
+            )
+            dst_blk.attn.w_o.weight.copy_(src_blk.attn.w_o.weight)
+            dst_blk.mlp.w_gate_up.weight.copy_(
+                torch.cat([src_blk.mlp.w_gate.weight, src_blk.mlp.w_up.weight], dim=0)
+            )
+            dst_blk.mlp.w_down.weight.copy_(src_blk.mlp.w_down.weight)
+        return fused
 
     def forward(
         self,
@@ -307,6 +402,8 @@ class NanoLM(nn.Module):
         cache_pos_tensor: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         bsz, seq_len = idx.shape
+        if start_pos < 0:
+            raise ValueError(f"start_pos must be non-negative, got {start_pos}")
         if start_pos + seq_len > self.cfg.max_seq_len:
             raise ValueError(
                 f"Sequence exceeds max_seq_len: {start_pos + seq_len} > {self.cfg.max_seq_len}"
@@ -335,13 +432,15 @@ class NanoLM(nn.Module):
 
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
         return logits, loss
 
     @torch.no_grad()
     def forward_with_entropy(self, idx: torch.Tensor) -> float:
         """Diagnostic forward returning mean causal attention Shannon entropy (nats)."""
         _bsz, seq_len = idx.shape
+        if seq_len > self.cfg.max_seq_len:
+            raise ValueError(f"Sequence exceeds max_seq_len: {seq_len} > {self.cfg.max_seq_len}")
         cos = self.rope_cos[:seq_len]
         sin = self.rope_sin[:seq_len]
         x = self.tok_emb(idx)
@@ -362,6 +461,6 @@ class NanoLM(nn.Module):
             if ptr not in seen:
                 seen.add(ptr)
                 total += p.numel()
-        if non_embedding:
+        if non_embedding and self.tok_emb.weight.data_ptr() in seen:
             total -= self.tok_emb.weight.numel()
         return total

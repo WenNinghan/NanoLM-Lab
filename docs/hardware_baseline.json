@@ -6,16 +6,36 @@
   "sm_count": 20,
   "total_vram_gb": 5.997,
   "l2_cache_bytes": 25165824,
-  "l2_cache_mb": 24.0,
+  "l2_cache_mib": 24.0,
+  "l2_cache_mb": 25.166,
   "bf16_supported": true,
   "gemm_shape": [
     4096,
     4096
   ],
-  "gemm_median_ms": 6.3983,
-  "sustained_bf16_tflops": 21.48,
-  "copy_buffer_mb": 128,
-  "copy_median_ms": 2.1027,
-  "empirical_dram_bw_gbs": 127.66,
-  "ridge_point_flops_per_byte": 168.26
+  "gemm_median_ms": 6.5412,
+  "sustained_bf16_tflops": 21.011,
+  "copy_buffer_bytes": 268435456,
+  "copy_buffer_mib": 256,
+  "copy_buffer_mb": 268.44,
+  "copy_median_ms": 4.3873,
+  "empirical_copy_bw_gbs": 122.37,
+  "read_median_ms": 1.9144,
+  "empirical_read_bw_gbs": 140.22,
+  "empirical_dram_bw_gbs": 140.22,
+  "copy_ridge_point_flops_per_byte": 171.71,
+  "read_ridge_point_flops_per_byte": 149.84,
+  "ridge_point_flops_per_byte": 149.84,
+  "telemetry_gemm": {
+    "sm_clock_mhz": 2790,
+    "mem_clock_mhz": 8201,
+    "power_draw_w": 64.99,
+    "temp_c": 65
+  },
+  "telemetry_mem": {
+    "sm_clock_mhz": 2805,
+    "mem_clock_mhz": 8201,
+    "power_draw_w": 50.76,
+    "temp_c": 55
+  }
 }

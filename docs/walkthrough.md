@@ -18,7 +18,7 @@
 
 ---
 
-## 2. 模型前向链路：`nanolm/model.py`（总计约 265 行）
+## 2. 模型前向链路：`nanolm/model.py`（总计约 410 行）
 
 ### 2.1 Embedding 与权重绑定 (`NanoLM.__init__` & `forward`)
 - `self.tok_emb(idx)` 将 `int64[B, T]` 查表映射为 `[B, T, D]`（`D=384`）。
@@ -39,7 +39,7 @@
 
 ### 2.5 Logits → CrossEntropy (`NanoLM.forward`)
 - 经 8 层 `TransformerBlock` 与末层 `norm_f` 后，复用 `lm_head`（权重即 `tok_emb.weight`）投影成 `logits: [B, T, V]`。
-- `F.cross_entropy(logits.view(-1, V), targets.view(-1))` 在一个前向里并行计算全部 `B * T` 个位置的 next-token 对数似然损失。
+- `F.cross_entropy(logits.reshape(-1, V), targets.reshape(-1))` 在一个前向里并行计算全部 `B * T` 个位置的 next-token 对数似然损失。
 
 ---
 
